@@ -508,6 +508,150 @@ fn virtual_preview_linear_mouse_selection_copies_across_unicode_lines() {
 }
 
 #[test]
+fn virtual_preview_highlights_search_matches_and_selected_line() {
+    for wrap in [false, true] {
+        for light in [false, true] {
+            let ctx = egui::Context::default();
+            let mut app = test_app();
+            app.virtual_preview = true;
+            app.light_theme = light;
+            app.tabs[0].word_wrap = wrap;
+            app.tabs[0].text = format!("İx first\nother İX {}\nplain", "words ".repeat(30)).into();
+            app.tabs[0].filter_text = "i\u{307}x".into();
+            app.apply_search();
+            app.tabs[0].highlight = Some(1);
+            app.tabs[0].highlight_color = HighlightColor::DarkRed;
+            let output = frame(&ctx, &mut app, vec![], false);
+            let line = |prefix: &str| output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text.starts_with(prefix) => Some(text),
+                _ => None,
+            }).unwrap();
+            let first = line("İx first");
+            let hit_color = if light { Color32::BLACK } else { Color32::WHITE };
+            assert!(first.galley.job.sections.iter().any(|section| {
+                section.format.color == hit_color
+                    && &first.galley.job.text[usize::from(section.byte_range.start)..usize::from(section.byte_range.end)] == "İx"
+            }), "wrap={wrap}, light={light}");
+            let selected = line("other İX");
+            let selected_color = if light { Color32::from_rgb(0, 38, 255) } else { Color32::from_rgb(0, 255, 255) };
+            assert!(selected.galley.job.sections.iter().all(|section| section.format.color == selected_color));
+            let background = HighlightColor::DarkRed.themed(light);
+            assert!(output.shapes.iter().any(|shape| matches!(
+                &shape.shape, egui::Shape::Rect(rect) if rect.fill == background
+                    && rect.rect.top() <= first.pos.y && rect.rect.bottom() > first.pos.y
+            )), "missing match background: wrap={wrap}, light={light}");
+            app.tabs[0].highlight_color = HighlightColor::DarkGray;
+            let output = frame(&ctx, &mut app, vec![], false);
+            assert!(!output.shapes.iter().any(|shape| matches!(
+                &shape.shape, egui::Shape::Rect(rect) if rect.fill == background
+            )));
+        }
+    }
+}
+
+#[test]
+fn virtual_preview_search_highlighting_handles_truncation_and_stale_text() {
+    for wrap in [false, true] {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.virtual_preview = true;
+        app.tabs[0].word_wrap = wrap;
+        let limit = crate::document::MAX_PREVIEW_LINE_BYTES;
+        app.tabs[0].text = format!("{}needle", "x".repeat(limit - 2)).into();
+        app.tabs[0].filter_text = "needle".into();
+        app.apply_search();
+        let output = frame(&ctx, &mut app, vec![], false);
+        let line = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text.starts_with("xxxx") => Some(text),
+            _ => None,
+        }).unwrap();
+        assert!(line.galley.job.text.ends_with("ne…"));
+        assert!(line.galley.job.sections.iter().any(|section| {
+            section.format.color == Color32::WHITE
+                && &line.galley.job.text[usize::from(section.byte_range.start)..usize::from(section.byte_range.end)] == "ne"
+        }), "visible part of match should be highlighted");
+        app.tabs[0].text = "different content".into();
+        let output = frame(&ctx, &mut app, vec![], false);
+        let line = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == "different content" => Some(text),
+            _ => None,
+        }).unwrap();
+        assert!(line.galley.job.sections.iter().all(|section| section.format.color == Color32::from_gray(212)));
+    }
+}
+
+#[test]
+fn virtual_preview_search_background_stays_behind_text_selection() {
+    for wrap in [false, true] {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.virtual_preview = true;
+        app.tabs[0].word_wrap = wrap;
+        app.tabs[0].text = "abc needle def".into();
+        app.tabs[0].filter_text = "needle".into();
+        app.apply_search();
+        let output = frame(&ctx, &mut app, vec![], false);
+        let line = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == "abc needle def" => Some(text),
+            _ => None,
+        }).unwrap();
+        let row = &line.galley.rows[0];
+        let start = line.pos + egui::vec2(row.glyphs[4].pos.x, row.rect().center().y);
+        let end = line.pos + egui::vec2(row.glyphs[10].pos.x, row.rect().center().y);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(start), button(start, true)], false);
+        let output = frame(&ctx, &mut app, vec![egui::Event::PointerMoved(end)], false);
+        let position = |color| output.shapes.iter().position(|shape| matches!(
+            &shape.shape, egui::Shape::Rect(rect) if rect.fill == color
+        )).unwrap();
+        let background = position(HighlightColor::DarkGreen.color());
+        let selection = position(ctx.style_of(ctx.theme()).visuals.selection.bg_fill);
+        let text = output.shapes.iter().position(|shape| matches!(
+            &shape.shape, egui::Shape::Text(text) if text.galley.job.text == "abc needle def"
+        )).unwrap();
+        assert!(background < selection && selection < text, "wrap={wrap}");
+    }
+}
+
+#[test]
+fn virtual_preview_highlights_search_matches_added_by_tail() {
+    use std::io::Write;
+    for wrap in [false, true] {
+        let path = std::env::temp_dir().join(format!(
+            "rusted-preview-highlight-tail-{}-{}.txt", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::write(&path, "hit first\n").unwrap();
+        let mut writer = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.virtual_preview = true;
+        app.tabs.clear();
+        app.open_startup_file(path.clone(), true);
+        app.tabs[0].word_wrap = wrap;
+        app.tabs[0].filter_open = true;
+        app.tabs[0].filter_text = "hit".into();
+        app.apply_search();
+        frame(&ctx, &mut app, vec![], false);
+        writer.write_all(b"HIT second\n").unwrap();
+        app.update_filter(true);
+        let output = frame(&ctx, &mut app, vec![], false);
+        let line = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == "HIT second" => Some(text),
+            _ => None,
+        }).unwrap();
+        assert!(line.galley.job.sections.iter().any(|section| {
+            section.format.color == Color32::WHITE
+                && &line.galley.job.text[usize::from(section.byte_range.start)..usize::from(section.byte_range.end)] == "HIT"
+        }), "wrap={wrap}");
+        drop(writer);
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
 fn virtual_preview_select_all_copies_complete_document_including_long_lines() {
     for wrap in [false, true] {
         let ctx = egui::Context::default();
@@ -715,13 +859,17 @@ fn virtual_preview_rectangular_selection_copies_offscreen_rows() {
 #[test]
 fn virtual_preview_rectangular_selection_copies_columns_after_tabs() {
     for scale in [1.0, 1.25] {
-        for wrap in [false, true] {
+        for (wrap, search) in [(false, false), (false, true), (true, false), (true, true)] {
             let ctx = egui::Context::default();
             ctx.set_pixels_per_point(scale);
             let mut app = test_app();
             app.virtual_preview = true;
             app.tabs[0].word_wrap = wrap;
             app.tabs[0].text = "prefix\tABCDEFG\nprefix\tABCDEFG".into();
+            if search {
+                app.tabs[0].filter_text = "CDE".into();
+                app.apply_search();
+            }
             let output = frame(&ctx, &mut app, vec![], false);
             let lines = output.shapes.iter().filter_map(|shape| match &shape.shape {
                 egui::Shape::Text(row) if row.galley.job.text == "prefix\tABCDEFG" => Some(row),
@@ -743,7 +891,7 @@ fn virtual_preview_rectangular_selection_copies_columns_after_tabs() {
             let output = frame(&ctx, &mut app, vec![egui::Event::Copy], false);
             assert!(output.platform_output.commands.iter().any(|command| matches!(
                 command, egui::OutputCommand::CopyText(text) if text == "BCD\nBCD"
-            )), "wrap={wrap} scale={scale}: {:?}", output.platform_output.commands);
+            )), "wrap={wrap} scale={scale} search={search}: {:?}", output.platform_output.commands);
         }
     }
 }
@@ -1721,6 +1869,36 @@ fn preview_wrapped_find_double_click_navigates_the_editor() {
     assert_eq!(app.status.1, 901);
     assert!(output.shapes.iter().any(|shape| matches!(
         &shape.shape, egui::Shape::Text(text) if text.galley.job.text.starts_with("hit target ")
+            && text.galley.job.sections.iter().all(|section| section.format.color == Color32::from_rgb(0, 255, 255))
+    )));
+}
+
+#[test]
+fn virtual_preview_find_result_highlights_unwrapped_line() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.virtual_preview = true;
+    app.tabs[0].filter_open = true;
+    app.tabs[0].text = (0..1000).map(|i| {
+        if i == 900 { "hit target".to_owned() } else { format!("other {i}") }
+    }).collect::<Vec<_>>().join("\n").into();
+    app.tabs[0].filter_text = "hit target".into();
+    app.apply_search();
+    goto_frame(&ctx, &mut app, vec![]);
+    let output = goto_frame(&ctx, &mut app, vec![]);
+    let pos = output.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.job.text.starts_with("   901  hit target") => {
+            Some(text.pos + text.galley.rows[0].rect().center().to_vec2())
+        }
+        _ => None,
+    }).unwrap();
+    goto_click(&ctx, &mut app, pos);
+    goto_click(&ctx, &mut app, pos);
+    let output = goto_frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.tabs[0].highlight, Some(900));
+    assert!(output.shapes.iter().any(|shape| matches!(
+        &shape.shape, egui::Shape::Text(text) if text.galley.job.text == "hit target"
+            && text.galley.job.sections.iter().all(|section| section.format.color == Color32::from_rgb(0, 255, 255))
     )));
 }
 
@@ -2276,6 +2454,13 @@ fn actual_editor_edits_clear_only_the_edited_line_highlight() {
     state.store(&ctx, id);
     frame(&ctx, &mut app, vec![egui::Event::Text("x".into())], false);
     assert_eq!(app.tabs[0].search_highlights.lines.iter().map(|r| r.len()).collect::<Vec<_>>(), vec![1, 0, 1]);
+    app.virtual_preview = true;
+    let output = frame(&ctx, &mut app, vec![], false);
+    let hits = output.shapes.iter().filter(|shape| matches!(
+        &shape.shape, egui::Shape::Text(text) if text.galley.job.text == "hit"
+            && text.galley.job.sections.iter().any(|section| section.format.color == Color32::WHITE)
+    )).count();
+    assert_eq!(hits, 2, "unchanged lines remain highlighted in preview");
 }
 
 #[test]

@@ -17,7 +17,8 @@ Shift with arrow keys or Home/End extends a linear selection. Ctrl+A selects
 the whole document, and Ctrl+C or Edit > Copy copies it. Rectangular selection
 uses visual rows when wrapped and can take time to copy across many lines.
 Find results can be searched and opened, and tailing still reads the original
-file. The preview does not show search highlights or hidden characters. It
+file. Search matches and the selected Find-result line are highlighted in the
+visible preview. The preview does not show hidden characters. It
 shows only the first 10 KiB (10,240 bytes) of a long line, with an ellipsis
 and a warning when the document contains truncated lines; mouse and
 rectangular selection cannot target the hidden remainder, although Ctrl+A

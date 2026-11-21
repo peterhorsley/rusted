@@ -1,5 +1,6 @@
 use crate::document::DocumentText;
-use eframe::egui::{self, Color32, FontId, Key, Modifiers};
+use crate::search::PreviewHighlights;
+use eframe::egui::{self, FontId, Key, Modifiers};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -108,14 +109,13 @@ fn cursor(point: Point, text: &str) -> egui::text::CCursor {
     egui::text::CCursor { index: char_at(text, point.byte).into(), prefer_next_row: point.next_row }
 }
 
-fn layout_line(ui: &egui::Ui, doc: &mut DocumentText, line: usize, font: &FontId, width: f32) -> Arc<egui::Galley> {
+fn layout_line(ui: &egui::Ui, doc: &mut DocumentText, line: usize, font: &FontId, width: f32, highlights: &PreviewHighlights<'_>) -> Arc<egui::Galley> {
     let (text, truncated) = doc.preview_lines_from(line).expect("selection line exists").next().expect("selection line exists");
-    let shown = if truncated { format!("{text}…") } else { text.to_owned() };
-    ui.fonts_mut(|fonts| fonts.layout(shown, font.clone(), Color32::WHITE, width))
+    highlights.layout(ui, line, text, truncated, font, width)
 }
 
-fn endpoint_row(ui: &egui::Ui, doc: &mut DocumentText, point: Point, font: &FontId, width: f32) -> usize {
-    let galley = layout_line(ui, doc, point.line, font, width);
+fn endpoint_row(ui: &egui::Ui, doc: &mut DocumentText, point: Point, font: &FontId, width: f32, highlights: &PreviewHighlights<'_>) -> usize {
+    let galley = layout_line(ui, doc, point.line, font, width, highlights);
     let range = doc.line_range(point.line).expect("selection line exists");
     let end = point.byte.min(range.len());
     let text = &doc[range.start..range.start + end];
@@ -150,9 +150,9 @@ fn move_horizontal(doc: &mut DocumentText, point: Point, right: bool) -> Point {
 
 fn visual_move(
     ui: &egui::Ui, doc: &mut DocumentText, point: Point, font: &FontId, width: f32,
-    key: Key,
+    key: Key, highlights: &PreviewHighlights<'_>,
 ) -> Point {
-    let galley = layout_line(ui, doc, point.line, font, width);
+    let galley = layout_line(ui, doc, point.line, font, width, highlights);
     let range = doc.line_range(point.line).expect("selection line exists");
     let text = &doc[range.start..range.start + point.byte.min(range.len())];
     let current = galley.layout_from_cursor(egui::text::CCursor {
@@ -166,13 +166,13 @@ fn visual_move(
         Key::ArrowDown if row_index + 1 < galley.rows.len() => (point.line, galley.clone(), row_index + 1),
         Key::ArrowUp if point.line > 0 => {
             let line = point.line - 1;
-            let previous = layout_line(ui, doc, line, font, width);
+            let previous = layout_line(ui, doc, line, font, width, highlights);
             let row = previous.rows.len() - 1;
             (line, previous, row)
         }
         Key::ArrowDown if point.line + 1 < doc.line_count() => {
             let line = point.line + 1;
-            (line, layout_line(ui, doc, line, font, width), 0)
+            (line, layout_line(ui, doc, line, font, width, highlights), 0)
         }
         Key::Home | Key::End => (point.line, galley.clone(), row_index),
         _ => return point,
@@ -195,7 +195,7 @@ fn visual_move(
 
 fn key_movement(
     ui: &mut egui::Ui, doc: &mut DocumentText, state: &mut PreviewSelection,
-    lines: &[DisplayedLine], clip: egui::Rect, font: &FontId, width: f32,
+    lines: &[DisplayedLine], clip: egui::Rect, font: &FontId, width: f32, highlights: &PreviewHighlights<'_>,
 ) -> Option<usize> {
     let mut action = None;
     ui.input_mut(|input| {
@@ -240,7 +240,7 @@ fn key_movement(
     } else if matches!(key, Key::ArrowLeft | Key::ArrowRight) {
         move_horizontal(doc, head, key == Key::ArrowRight)
     } else {
-        visual_move(ui, doc, head, font, width, key)
+        visual_move(ui, doc, head, font, width, key, highlights)
     };
     state.selection = Some(Selection::Linear { anchor: if extend { old_anchor } else { new_head }, head: new_head });
     if let Some(line) = lines.iter().find(|line| line.line == new_head.line && new_head.byte <= line.text_len) {
@@ -257,7 +257,7 @@ fn key_movement(
     }
 }
 
-fn copy_selection(ui: &egui::Ui, doc: &mut DocumentText, selection: &Selection, font: &FontId, width: f32) -> String {
+fn copy_selection(ui: &egui::Ui, doc: &mut DocumentText, selection: &Selection, font: &FontId, width: f32, highlights: &PreviewHighlights<'_>) -> String {
     match selection {
         Selection::Linear { anchor, head } => {
             let (start, end) = if (anchor.line, anchor.byte) <= (head.line, head.byte) { (anchor, head) } else { (head, anchor) };
@@ -266,8 +266,8 @@ fn copy_selection(ui: &egui::Ui, doc: &mut DocumentText, selection: &Selection, 
             doc[first.start + start.byte.min(first.len())..last.start + end.byte.min(last.len())].to_owned()
         }
         Selection::Rectangular { anchor, head } => {
-            let a = (anchor.point.line, endpoint_row(ui, doc, anchor.point, font, width));
-            let b = (head.point.line, endpoint_row(ui, doc, head.point, font, width));
+            let a = (anchor.point.line, endpoint_row(ui, doc, anchor.point, font, width, highlights));
+            let b = (head.point.line, endpoint_row(ui, doc, head.point, font, width, highlights));
             let (first, last) = if a <= b { (a, b) } else { (b, a) };
             let (left, right) = (anchor.x.min(head.x), anchor.x.max(head.x));
             let mut output = String::new();
@@ -275,8 +275,7 @@ fn copy_selection(ui: &egui::Ui, doc: &mut DocumentText, selection: &Selection, 
             let lines = doc.preview_lines_from(first.0).expect("selection line exists");
             for (offset, (text, truncated)) in lines.take(last.0 - first.0 + 1).enumerate() {
                 let line = first.0 + offset;
-                let shown = if truncated { format!("{text}…") } else { text.to_owned() };
-                let galley = ui.fonts_mut(|fonts| fonts.layout(shown, font.clone(), Color32::WHITE, width));
+                let galley = highlights.layout(ui, line, text, truncated, font, width);
                 let mut start_char = 0;
                 for (row_index, row) in galley.rows.iter().enumerate() {
                     let count = usize::from(row.char_count_excluding_newline());
@@ -300,7 +299,7 @@ fn copy_selection(ui: &egui::Ui, doc: &mut DocumentText, selection: &Selection, 
 pub(crate) fn show(
     ui: &mut egui::Ui, doc: &mut DocumentText, state: &mut PreviewSelection,
     lines: &[DisplayedLine], clip: egui::Rect, font: &FontId, width: f32,
-    focus_id: egui::Id, focus: bool,
+    focus_id: egui::Id, focus: bool, highlights: &PreviewHighlights<'_>,
 ) -> Option<usize> {
     state.sync_revision(doc.revision());
     let response = ui.interact(clip, focus_id, egui::Sense::click_and_drag());
@@ -357,7 +356,7 @@ pub(crate) fn show(
             head: Point { line, byte: last.len(), next_row: false },
         });
     }
-    let scroll_to = if focused { key_movement(ui, doc, state, lines, clip, font, width) } else { None };
+    let scroll_to = if focused { key_movement(ui, doc, state, lines, clip, font, width, highlights) } else { None };
     let copy = focused && state.has_selection() && ui.input_mut(|input| {
         let mut copy = false;
         input.events.retain(|event| {
@@ -367,13 +366,13 @@ pub(crate) fn show(
     });
     if (copy || std::mem::take(&mut state.copy_requested)) && state.has_selection() {
         let selection = state.selection.as_ref().expect("selection exists");
-        ui.ctx().copy_text(copy_selection(ui, doc, selection, font, width));
+        ui.ctx().copy_text(copy_selection(ui, doc, selection, font, width, highlights));
     }
 
     let rect_bounds = match &state.selection {
         Some(Selection::Rectangular { anchor, head }) => {
-            let a = (anchor.point.line, endpoint_row(ui, doc, anchor.point, font, width));
-            let b = (head.point.line, endpoint_row(ui, doc, head.point, font, width));
+            let a = (anchor.point.line, endpoint_row(ui, doc, anchor.point, font, width, highlights));
+            let b = (head.point.line, endpoint_row(ui, doc, head.point, font, width, highlights));
             Some((a.min(b), a.max(b), anchor.x.min(head.x), anchor.x.max(head.x)))
         }
         _ => None,
@@ -441,7 +440,9 @@ mod tests {
         let ctx = egui::Context::default();
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
             let start = std::time::Instant::now();
-            let copied = copy_selection(ui, &mut doc, &selection, &FontId::monospace(14.0), f32::INFINITY);
+            let search = crate::search::SearchHighlights::default();
+            let highlights = PreviewHighlights::new(&search, doc.revision(), None, crate::search::HighlightColor::default(), false);
+            let copied = copy_selection(ui, &mut doc, &selection, &FontId::monospace(14.0), f32::INFINITY, &highlights);
             eprintln!("rectangular copy of {count} lines: {:?}", start.elapsed());
             assert_eq!(copied.lines().count(), count);
         });

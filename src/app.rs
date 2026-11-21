@@ -248,6 +248,7 @@ pub(crate) fn reload_from_disk(tab: &mut Tab, path: &Path) -> bool {
     tab.text = (if tab.crlf { s.replace("\r\n", "\n") } else { s }).into();
     tab.saved_text = tab.text.clone();
     tab.search_highlights.search(&tab.text, &tab.applied.0, tab.applied.1);
+    tab.search_highlights.set_revision(tab.text.revision());
     tab.disk_len = bytes.len() as u64;
     tab.dirty = false;
     tab.highlight = None;
@@ -818,6 +819,7 @@ impl App {
         state.store(ctx, id);
         tab.text = text.into();
         tab.search_highlights.edited(&tab.text);
+        tab.search_highlights.set_revision(tab.text.revision());
         tab.dirty = tab.text != tab.saved_text;
         tab.highlight = None;
         tab.col_sel = None;
@@ -858,6 +860,7 @@ impl App {
         remember_history(&mut self.filter_history, &text);
         tab.applied = (text, tab.case_sensitive);
         tab.search_highlights.search(&tab.text, &tab.applied.0, tab.applied.1);
+        tab.search_highlights.set_revision(tab.text.revision());
         tab.filter.applied = None;
         self.update_filter(false);
     }
@@ -878,6 +881,7 @@ impl App {
         if disk_changed {
             tab.scroll_to_end = true;
             tab.search_highlights.tailed(&tab.text, &tab.applied.0, tab.applied.1);
+            tab.search_highlights.set_revision(tab.text.revision());
         }
         if !filter_open {
             return;

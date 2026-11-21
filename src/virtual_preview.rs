@@ -1,11 +1,12 @@
 use crate::app::App;
 use crate::document::MAX_PREVIEW_LINE_BYTES;
 use crate::preview_selection::{self, DisplayedLine};
+use crate::search::PreviewHighlights;
 use eframe::egui::{self, Color32, FontId, Key, Modifiers};
 
 impl App {
     pub(crate) fn virtual_preview_ui(&mut self, ui: &mut egui::Ui) {
-        ui.label("Virtual preview: read-only, no search highlighting or hidden markers.");
+        ui.label("Virtual preview: read-only, no hidden markers.");
         if self.tabs[self.active].text.has_truncated_preview_lines() {
             ui.colored_label(
                 ui.visuals().warn_fg_color,
@@ -76,6 +77,9 @@ impl App {
         let focus = std::mem::take(&mut self.focus_editor);
         let width_id = egui::Id::unique(("virtual_width", tab.id));
         let color = if self.light_theme { Color32::from_gray(50) } else { Color32::from_gray(212) };
+        let highlights = PreviewHighlights::new(
+            &tab.search_highlights, tab.text.revision(), tab.highlight, tab.highlight_color, self.light_theme,
+        );
         let mut first_visible = 0;
         scroll.show_viewport(ui, |ui, viewport| {
             let first = ((viewport.min.y / row_height).floor() as usize).min(total - 1);
@@ -85,12 +89,7 @@ impl App {
             let mut rows = Vec::new();
             if let Some(lines) = tab.text.preview_lines_from(first) {
                 for (line, (text, truncated)) in lines.take(end.saturating_sub(first)).enumerate() {
-                    let shown = if truncated {
-                        format!("{text}…")
-                    } else {
-                        text.to_owned()
-                    };
-                    let galley = ui.fonts_mut(|fonts| fonts.layout_no_wrap(shown, font.clone(), color));
+                    let galley = highlights.layout(ui, first + line, text, truncated, &font, f32::INFINITY);
                     max_width = max_width.max(galley.size().x);
                     rows.push((first + line, galley, text.len()));
                 }
@@ -109,7 +108,8 @@ impl App {
                 line, pos: egui::pos2(origin.x + gutter_width, origin.y + line as f32 * row_height),
                 galley, text_len,
             }).collect::<Vec<_>>();
-            if let Some(line) = preview_selection::show(ui, &mut tab.text, &mut tab.preview.selection, &rows, text_clip, &font, f32::INFINITY, focus_id, focus) {
+            highlights.paint_background(ui, &rows, text_clip);
+            if let Some(line) = preview_selection::show(ui, &mut tab.text, &mut tab.preview.selection, &rows, text_clip, &font, f32::INFINITY, focus_id, focus, &highlights) {
                 tab.scroll_to_goto = Some(line);
                 ui.ctx().request_repaint();
             }

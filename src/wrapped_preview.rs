@@ -2,9 +2,9 @@ use crate::app::App;
 use crate::document::DocumentText;
 use crate::preview_selection::PreviewSelection;
 use crate::preview_selection::{self, DisplayedLine};
+use crate::search::PreviewHighlights;
 use crate::sparse_heights::SparseHeights;
 use eframe::egui::{self, Color32, FontId, Key, Modifiers};
-use std::sync::Arc;
 
 #[derive(Default)]
 pub(crate) struct VirtualPreviewState {
@@ -47,19 +47,14 @@ impl WrapIndex {
     }
 }
 
-fn layout_line(ui: &mut egui::Ui, text: &str, truncated: bool, font: &FontId, width: f32, color: Color32) -> Arc<egui::Galley> {
-    let shown = if truncated { format!("{text}…") } else { text.to_owned() };
-    ui.fonts_mut(|fonts| fonts.layout(shown, font.clone(), color, width))
-}
-
 fn measure_last_page(
     ui: &mut egui::Ui, text: &mut DocumentText, index: &mut WrapIndex,
-    font: &FontId, width: f32, color: Color32, rows_needed: usize,
+    font: &FontId, width: f32, highlights: &PreviewHighlights<'_>, rows_needed: usize,
 ) {
     let mut measured_rows = 0;
     for line in (0..index.key.lines).rev() {
         let (text, truncated) = text.preview_lines_from(line).expect("indexed line").next().expect("indexed line");
-        let galley = layout_line(ui, text, truncated, font, width, color);
+        let galley = highlights.layout(ui, line, text, truncated, font, width);
         let rows = galley.rows.len().max(1);
         index.set_rows(line, rows);
         measured_rows += rows;
@@ -82,6 +77,9 @@ impl App {
         let area_height = ui.available_height();
         let width = (ui.available_width() - gutter_width - ui.spacing().scroll.allocated_width()).max(1.0);
         let color = if self.light_theme { Color32::from_gray(50) } else { Color32::from_gray(212) };
+        let highlights = PreviewHighlights::new(
+            &tab.search_highlights, tab.text.revision(), tab.highlight, tab.highlight_color, self.light_theme,
+        );
         let key = WrapKey {
             revision: tab.text.revision(), lines: total, width, font: font.clone(),
             pixels_per_point: ui.ctx().pixels_per_point(),
@@ -126,7 +124,7 @@ impl App {
         }
         let page_rows = (area_height / row_height).ceil() as usize + 1;
         if end || jump.is_some_and(|line| line >= total.saturating_sub(page_rows)) {
-            measure_last_page(ui, &mut tab.text, index, &font, width, color, page_rows);
+            measure_last_page(ui, &mut tab.text, index, &font, width, &highlights, page_rows);
         }
         if end {
             target_offset = Some((index.prefix(total) as f32 * row_height - area_height).max(0.0));
@@ -157,7 +155,7 @@ impl App {
                     if y > viewport.max.y + row_height {
                         break;
                     }
-                    let galley = layout_line(ui, text, truncated, &font, width, color);
+                    let galley = highlights.layout(ui, line, text, truncated, &font, width);
                     index.set_rows(line, galley.rows.len());
                     rows.push((line, y, galley, text.len()));
                 }
@@ -171,7 +169,8 @@ impl App {
             let rows = rows.into_iter().map(|(line, y, galley, text_len)| DisplayedLine {
                 line, pos: egui::pos2(origin.x + gutter_width, origin.y + y), galley, text_len,
             }).collect::<Vec<_>>();
-            if let Some(line) = preview_selection::show(ui, &mut tab.text, &mut tab.preview.selection, &rows, text_clip, &font, width, focus_id, focus) {
+            highlights.paint_background(ui, &rows, text_clip);
+            if let Some(line) = preview_selection::show(ui, &mut tab.text, &mut tab.preview.selection, &rows, text_clip, &font, width, focus_id, focus, &highlights) {
                 tab.scroll_to_goto = Some(line);
                 ui.ctx().request_repaint();
             }

@@ -159,6 +159,7 @@ pub(crate) fn column_keys(ctx: &egui::Context, tab: &mut Tab, galley: &egui::Gal
     if cut || del {
         delete_column(&mut tab.text, &sel, galley);
         tab.search_highlights.edited(&tab.text);
+        tab.search_highlights.set_revision(tab.text.revision());
         let (l0, l1, x0, _) = sel.bounds();
         tab.col_sel = Some(ColSel { anchor: (l0, x0), head: (l1, x0) });
         tab.dirty = tab.text != tab.saved_text;
@@ -539,6 +540,7 @@ impl App {
             highlights.edited(&tab.text);
             ui.ctx().request_repaint();
         }
+        highlights.set_revision(tab.text.revision());
         if hl != tab.highlight {
             ui.ctx().request_repaint();
         }
