@@ -161,6 +161,8 @@ impl App {
                         let mut state = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
                         state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(offset))));
                         state.store(ui.ctx(), id);
+                    } else {
+                        tab.preview.selection.move_to_line(tab.text.revision(), target);
                     }
                     tab.col_sel = None;
                     tab.scroll_to_goto = Some(line - 1);
@@ -270,6 +272,7 @@ impl App {
         if self.virtual_preview && tab.word_wrap {
             if let Some(line) = crate::virtual_filter::show_wrapped_results(ui, &mut tab.filter, tab.id, tab.tail, &font, tab.hidden_chars) {
                 tab.highlight = Some(line);
+                tab.preview.selection.move_to_line(tab.text.revision(), line);
                 tab.scroll_to_highlight = true;
                 tab.scroll_to_end = false;
                 tab.tail = false;
@@ -351,6 +354,9 @@ impl App {
         tab.filter.selected = selected;
         if let Some(line) = jump {
             tab.highlight = Some(line);
+            if self.virtual_preview {
+                tab.preview.selection.move_to_line(tab.text.revision(), line);
+            }
             tab.scroll_to_highlight = true;
             tab.scroll_to_end = false;
             tab.tail = false;
@@ -405,11 +411,13 @@ impl App {
                     ui.close();
                 }
             });
-            let editable = self.browser.is_none() && !self.tabs[self.active].tail && !self.virtual_preview;
+            let editable = self.browser.is_none() && !self.tabs[self.active].tail;
             let mut action = None;
             let menu = ui.menu_button("Edit", |ui| {
                 let (can_undo, can_redo, selected) = if self.virtual_preview {
-                    (false, false, self.tabs[self.active].preview.selection.has_selection())
+                    let tab = &self.tabs[self.active];
+                    let (undo, redo) = tab.preview.selection.history_availability(tab.text.revision());
+                    (undo, redo, tab.preview.selection.has_selection())
                 } else {
                     self.edit_availability(ui)
                 };
@@ -424,7 +432,7 @@ impl App {
                 for (label, shortcut, enabled, command) in [
                     ("Undo", "Ctrl+Z", editable && can_undo, EditAction::Undo),
                     ("Redo", "Ctrl+Y", editable && can_redo, EditAction::Redo),
-                    ("Cut", "Ctrl+X", editable && selected, EditAction::Cut),
+                    ("Cut", "Ctrl+X", editable && selected && (!self.virtual_preview || self.tabs[self.active].preview.selection.has_linear_selection()), EditAction::Cut),
                     ("Copy", "Ctrl+C", self.browser.is_none() && selected, EditAction::Copy),
                     ("Paste", "Ctrl+V", editable && matches!(self.clipboard_status, Ok(true)), EditAction::Paste),
                 ] {
@@ -444,8 +452,12 @@ impl App {
                 self.edit_menu_open = false;
             }
             if let Some(action) = action {
-                if self.virtual_preview && matches!(action, EditAction::Copy) {
-                    self.tabs[self.active].preview.selection.request_copy();
+                if self.virtual_preview {
+                    if matches!(action, EditAction::Copy) {
+                        self.tabs[self.active].preview.selection.request_copy();
+                    } else {
+                        self.tabs[self.active].preview.selection.request_edit(action);
+                    }
                     self.focus_editor = true;
                 } else {
                     let tab_id = self.tabs[self.active].id;
@@ -457,6 +469,18 @@ impl App {
             }
             ui.menu_button("Program", |ui| {
                 if ui.button(if self.virtual_preview { "Disable virtual preview" } else { "Enable virtual preview" }).clicked() {
+                    for tab in &mut self.tabs {
+                        if self.virtual_preview {
+                            if tab.preview.entry_revision.is_some_and(|revision| revision != tab.text.revision()) {
+                                #[allow(deprecated)]
+                                let id = egui::Id::new(("editor", tab.id));
+                                egui::text_edit::TextEditState::default().store(ui.ctx(), id);
+                            }
+                            tab.preview.entry_revision = None;
+                        } else {
+                            tab.preview.entry_revision = Some(tab.text.revision());
+                        }
+                    }
                     self.virtual_preview = !self.virtual_preview;
                     self.pending_edit = None;
                     self.editor_selection = None;

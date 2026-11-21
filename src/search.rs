@@ -270,7 +270,7 @@ impl SearchHighlights {
         self.revision = Some(revision);
     }
 
-    fn is_current(&self, revision: u64) -> bool {
+    pub(crate) fn is_current(&self, revision: u64) -> bool {
         self.revision == Some(revision)
     }
 
@@ -291,6 +291,7 @@ impl SearchHighlights {
         if !self.active || self.snapshot == text {
             return;
         }
+
         let old: Vec<_> = self.snapshot.split('\n').collect();
         let new: Vec<_> = text.split('\n').collect();
         let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
@@ -299,6 +300,31 @@ impl SearchHighlights {
         let end = self.lines.len().saturating_sub(suffix);
         self.lines.splice(prefix..end, std::iter::repeat_with(Vec::new).take(new.len() - prefix - suffix));
         self.snapshot = text.to_owned();
+    }
+
+    pub(crate) fn virtual_edit(
+        &mut self, doc: &mut crate::document::DocumentText, old_revision: u64,
+        range: std::ops::Range<usize>, replacement: &str, first: usize, old_last: usize,
+        pattern: &str, case: bool,
+    ) {
+        if !self.active {
+            self.set_revision(doc.revision());
+            return;
+        }
+        if !self.is_current(old_revision) {
+            self.search(doc, pattern, case);
+            self.set_revision(doc.revision());
+            return;
+        }
+        self.snapshot.replace_range(range, replacement);
+        let last = first + replacement.bytes().filter(|byte| *byte == b'\n').count();
+        let mut lines = Vec::new();
+        for line in first..=last {
+            let range = doc.line_range(line).expect("edited line exists");
+            lines.push(match_ranges(&doc[range], pattern, case));
+        }
+        self.lines.splice(first..old_last + 1, lines);
+        self.set_revision(doc.revision());
     }
 
     pub(crate) fn tailed(&mut self, text: &str, pattern: &str, case: bool) {
@@ -344,6 +370,35 @@ pub(crate) struct FilterWrapCache {
 }
 
 impl FilterState {
+    pub(crate) fn virtual_edit(
+        &mut self, doc: &mut crate::document::DocumentText, first: usize, old_last: usize,
+        inserted_lines: usize, pattern: &str, case: bool,
+    ) {
+        self.preview_wrap_cache = None;
+        self.wrap_cache = None;
+        self.selected = None;
+        let start = self.results.partition_point(|entry| entry.0 < first);
+        let end = self.results.partition_point(|entry| entry.0 <= old_last);
+        let total = doc.line_count();
+        let mut matches = Vec::new();
+        let needle = if case { pattern.to_owned() } else { pattern.to_lowercase() };
+        for line in first..=first + inserted_lines {
+            let range = doc.line_range(line).expect("edited line exists");
+            let text = &doc[range];
+            if !needle.is_empty() && if case { text.contains(&needle) } else { text.to_lowercase().contains(&needle) } {
+                matches.push((line, text.to_owned(), line + 1 < total));
+            }
+        }
+        let suffix = start + matches.len();
+        self.results.splice(start..end, matches);
+        for entry in &mut self.results[suffix..] {
+            entry.0 = entry.0 - (old_last - first) + inserted_lines;
+        }
+        self.line = total - 1;
+        self.offset = doc.line_range(self.line).expect("last line exists").start;
+        self.needs_rescan = false;
+    }
+
     pub(crate) fn scan(&mut self, text: &str, pat: &str, case: bool) {
         self.preview_wrap_cache = None;
         let keep = self.line;

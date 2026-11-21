@@ -50,7 +50,11 @@ pub(crate) fn paint_hidden_markers(ui: &egui::Ui, lines: &[DisplayedLine], clip:
 
 impl App {
     pub(crate) fn virtual_preview_ui(&mut self, ui: &mut egui::Ui) {
-        ui.label("Virtual preview: read-only.");
+        ui.label(if self.tabs[self.active].tail {
+            "Virtual editor: tailing is read-only."
+        } else {
+            "Virtual editor: rectangular selection is copy-only."
+        });
         if self.tabs[self.active].text.has_truncated_preview_lines() {
             ui.colored_label(
                 ui.visuals().warn_fg_color,
@@ -127,10 +131,13 @@ impl App {
             &tab.search_highlights, tab.text.revision(), tab.highlight, tab.highlight_color, self.light_theme,
         );
         let mut first_visible = 0;
+        let mut last_visible = 0;
+        let mut actions = Vec::new();
         scroll.show_viewport(ui, |ui, viewport| {
             let first = ((viewport.min.y / row_height).floor() as usize).min(total - 1);
             let end = ((viewport.max.y / row_height).ceil() as usize + 1).min(total);
             first_visible = first;
+            last_visible = end;
             let mut max_width = ui.ctx().data_mut(|data| data.get_temp::<f32>(width_id).unwrap_or(0.0));
             let mut rows = Vec::new();
             if let Some(lines) = tab.text.preview_lines_from(first) {
@@ -156,7 +163,9 @@ impl App {
                 galley, text_len, terminated, newline_wraps: false,
             }).collect::<Vec<_>>();
             highlights.paint_background(ui, &rows, text_clip);
-            if let Some(line) = preview_selection::show(ui, &mut tab.text, &mut tab.preview.selection, &rows, text_clip, &font, f32::INFINITY, focus_id, focus, hidden, &highlights) {
+            let (scroll_to, input) = preview_selection::show(ui, &mut tab.text, &mut tab.preview.selection, &rows, text_clip, &font, f32::INFINITY, focus_id, focus, hidden, !tab.tail, &highlights);
+            actions = input;
+            if let Some(line) = scroll_to {
                 tab.scroll_to_goto = Some(line);
                 ui.ctx().request_repaint();
             }
@@ -168,6 +177,7 @@ impl App {
             if hidden {
                 paint_hidden_markers(ui, &rows, text_clip, &font);
             }
+            preview_selection::paint_ime(ui, &tab.preview.selection, &rows, text_clip, &font);
             let gutter = egui::Rect::from_min_max(
                 clip.min, egui::pos2((clip.left() + gutter_width).min(clip.right()), clip.bottom()),
             );
@@ -188,5 +198,10 @@ impl App {
         });
         self.status = (total, first_visible + 1, 1);
         tab.preview.anchor = first_visible;
+        if let Some(line) = preview_selection::apply_edits(ui, tab, actions, &mut self.message, &font, f32::INFINITY, hidden, self.light_theme) {
+            if line < first_visible || line >= last_visible {
+                tab.scroll_to_goto = Some(line);
+            }
+        }
     }
 }

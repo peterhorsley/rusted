@@ -12,6 +12,7 @@ pub(crate) struct VirtualPreviewState {
     pub(crate) anchor: usize,
     anchor_row: usize,
     pub(crate) was_wrapped: bool,
+    pub(crate) entry_revision: Option<u64>,
     wrap: Option<WrapIndex>,
     pub(crate) selection: PreviewSelection,
 }
@@ -92,7 +93,7 @@ impl App {
             pixels_per_point: ui.ctx().pixels_per_point(), hidden,
         };
         let preserve_row = tab.preview.was_wrapped && tab.preview.wrap.as_ref().is_some_and(|index| {
-            index.key.hidden != hidden && index.key.revision == key.revision && index.key.lines == key.lines
+            (index.key.hidden != hidden || index.key.revision != key.revision)
                 && index.key.width == key.width && index.key.font == key.font
                 && index.key.pixels_per_point == key.pixels_per_point
         });
@@ -167,6 +168,8 @@ impl App {
         let focus = std::mem::take(&mut self.focus_editor);
         let mut first_visible = 0;
         let mut first_visible_row = 0;
+        let mut last_visible = 0;
+        let mut actions = Vec::new();
         scroll.show_viewport(ui, |ui, viewport| {
             let row = (viewport.min.y / row_height).max(0.0).floor() as usize;
             let first = index.line_at(row);
@@ -185,6 +188,7 @@ impl App {
                     let extra = hidden && terminated && newline_wraps(&galley, width, marker_width);
                     index.set_rows(line, galley.rows.len() + usize::from(extra));
                     rows.push((line, y, galley, text.len(), terminated, extra));
+                    last_visible = line + 1;
                 }
             }
             ui.set_min_size(egui::vec2(ui.available_width(), index.prefix(total) as f32 * row_height));
@@ -197,7 +201,9 @@ impl App {
                 line, pos: egui::pos2(origin.x + gutter_width, origin.y + y), galley, text_len, terminated, newline_wraps,
             }).collect::<Vec<_>>();
             highlights.paint_background(ui, &rows, text_clip);
-            if let Some(line) = preview_selection::show(ui, &mut tab.text, &mut tab.preview.selection, &rows, text_clip, &font, width, focus_id, focus, hidden, &highlights) {
+            let (scroll_to, input) = preview_selection::show(ui, &mut tab.text, &mut tab.preview.selection, &rows, text_clip, &font, width, focus_id, focus, hidden, !tab.tail, &highlights);
+            actions = input;
+            if let Some(line) = scroll_to {
                 tab.scroll_to_goto = Some(line);
                 ui.ctx().request_repaint();
             }
@@ -209,6 +215,7 @@ impl App {
             if hidden {
                 paint_hidden_markers(ui, &rows, text_clip, &font);
             }
+            preview_selection::paint_ime(ui, &tab.preview.selection, &rows, text_clip, &font);
             let gutter = egui::Rect::from_min_max(
                 clip.min, egui::pos2((clip.left() + gutter_width).min(clip.right()), clip.bottom()),
             );
@@ -226,6 +233,11 @@ impl App {
         tab.preview.anchor = first_visible;
         tab.preview.anchor_row = first_visible_row;
         self.status = (total, first_visible + 1, 1);
+        if let Some(line) = preview_selection::apply_edits(ui, tab, actions, &mut self.message, &font, width, hidden, self.light_theme) {
+            if line < first_visible || line >= last_visible {
+                tab.scroll_to_goto = Some(line);
+            }
+        }
     }
 }
 

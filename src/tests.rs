@@ -471,7 +471,314 @@ fn virtual_preview_layouts_only_viewport_and_navigates() {
     assert_eq!(home[0], "row 00000");
     let original = app.tabs[0].text.to_string();
     frame(&ctx, &mut app, vec![egui::Event::Text("edited".into()), egui::Event::Paste("paste".into())], false);
+    assert_eq!(app.tabs[0].text, format!("editedpaste{original}"));
+}
+
+#[test]
+fn virtual_editing_unicode_selection_history_and_search() {
+    for wrap in [false, true] {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.virtual_preview = true;
+        app.tabs[0].word_wrap = wrap;
+        app.tabs[0].text = "aé\nhit\nlast".into();
+        app.tabs[0].saved_text = app.tabs[0].text.to_string();
+        app.tabs[0].filter_open = true;
+        app.tabs[0].filter_text = "hit".into();
+        app.apply_search();
+        frame(&ctx, &mut app, vec![], false);
+        frame(&ctx, &mut app, vec![key_event(Key::End, Modifiers::NONE)], false);
+        frame(&ctx, &mut app, vec![key_event(Key::Backspace, Modifiers::NONE)], false);
+        assert_eq!(app.tabs[0].text, "a\nhit\nlast");
+        frame(&ctx, &mut app, vec![key_event(Key::Delete, Modifiers::NONE)], false);
+        assert_eq!(app.tabs[0].text, "ahit\nlast");
+        assert_eq!(app.tabs[0].filter.results[0].0, 0);
+        assert_eq!(app.tabs[0].search_highlights.lines[0], vec![1..4]);
+        frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)], false);
+        assert_eq!(app.tabs[0].text, "a\nhit\nlast");
+        frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)], false);
+        assert_eq!(app.tabs[0].text, "aé\nhit\nlast");
+        assert!(!app.tabs[0].dirty);
+        frame(&ctx, &mut app, vec![key_event(Key::Y, Modifiers::COMMAND)], false);
+        assert_eq!(app.tabs[0].text, "a\nhit\nlast");
+        frame(&ctx, &mut app, vec![key_event(Key::A, Modifiers::COMMAND)], false);
+        frame(&ctx, &mut app, vec![egui::Event::Paste("hit\r\n😀".into())], false);
+        assert_eq!(app.tabs[0].text, "hit\n😀");
+        assert_eq!(app.tabs[0].filter.results, vec![(0, "hit".to_owned(), true)]);
+        assert_eq!(app.tabs[0].search_highlights.snapshot, "hit\n😀");
+        assert_eq!(app.tabs[0].search_highlights.lines, vec![vec![0..3], vec![]]);
+        frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)], false);
+        assert_eq!(app.tabs[0].text, "a\nhit\nlast");
+        frame(&ctx, &mut app, vec![egui::Event::Text("new".into())], false);
+        frame(&ctx, &mut app, vec![key_event(Key::Y, Modifiers::COMMAND)], false);
+        assert_eq!(app.tabs[0].text, "new");
+    }
+}
+
+#[test]
+fn virtual_editing_enter_tab_and_delete_join_lines() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.virtual_preview = true;
+    app.tabs[0].text = "ab".into();
+    frame(&ctx, &mut app, vec![], false);
+    frame(&ctx, &mut app, vec![key_event(Key::ArrowRight, Modifiers::NONE)], false);
+    frame(&ctx, &mut app, vec![key_event(Key::Enter, Modifiers::NONE), key_event(Key::Tab, Modifiers::NONE)], false);
+    assert_eq!(app.tabs[0].text, "a\n\tb");
+    frame(&ctx, &mut app, vec![key_event(Key::Backspace, Modifiers::NONE)], false);
+    frame(&ctx, &mut app, vec![key_event(Key::Backspace, Modifiers::NONE)], false);
+    assert_eq!(app.tabs[0].text, "ab");
+}
+
+#[test]
+fn virtual_editing_preserves_input_order_within_a_frame() {
+    for wrap in [false, true] {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.virtual_preview = true;
+        app.tabs[0].word_wrap = wrap;
+        app.tabs[0].text = "end".into();
+        frame(&ctx, &mut app, vec![], false);
+        frame(&ctx, &mut app, vec![
+            egui::Event::Text("a".into()),
+            key_event(Key::ArrowLeft, Modifiers::NONE),
+            egui::Event::Text("b".into()),
+        ], false);
+        assert_eq!(app.tabs[0].text, "baend");
+        frame(&ctx, &mut app, vec![
+            egui::Event::Text("x".into()),
+            key_event(Key::A, Modifiers::COMMAND),
+            egui::Event::Text("replacement".into()),
+        ], false);
+        assert_eq!(app.tabs[0].text, "replacement");
+    }
+}
+
+#[test]
+fn virtual_editing_rejects_hidden_remainder_and_tail_mutations() {
+    for wrap in [false, true] {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.virtual_preview = true;
+        app.tabs[0].word_wrap = wrap;
+        let long = "x".repeat(crate::document::MAX_PREVIEW_LINE_BYTES + 5);
+        app.tabs[0].text = long.clone().into();
+        frame(&ctx, &mut app, vec![], false);
+        frame(&ctx, &mut app, vec![key_event(Key::End, Modifiers::COMMAND)], false);
+        frame(&ctx, &mut app, vec![key_event(Key::Backspace, Modifiers::NONE)], false);
+        assert_eq!(app.tabs[0].text, long);
+        assert!(app.message.as_deref().is_some_and(|message| message.contains("visible")));
+        frame(&ctx, &mut app, vec![key_event(Key::A, Modifiers::COMMAND)], false);
+        frame(&ctx, &mut app, vec![egui::Event::Text("replacement".into())], false);
+        assert_eq!(app.tabs[0].text, "replacement");
+        app.tabs[0].tail = true;
+        frame(&ctx, &mut app, vec![egui::Event::Text("blocked".into()), egui::Event::Paste("blocked".into())], false);
+        assert_eq!(app.tabs[0].text, "replacement");
+    }
+}
+
+#[test]
+fn virtual_editing_ime_commit_does_not_duplicate_composition_keys() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.virtual_preview = true;
+    app.tabs[0].text = "abc".into();
+    frame(&ctx, &mut app, vec![], false);
+    frame(&ctx, &mut app, vec![
+        egui::Event::Ime(egui::ImeEvent::Preedit { text: "é".into(), active_range_chars: None }),
+    ], false);
+    assert_eq!(app.tabs[0].text, "abc");
+    frame(&ctx, &mut app, vec![
+        key_event(Key::Enter, Modifiers::NONE),
+        egui::Event::Ime(egui::ImeEvent::Commit("é".into())),
+    ], false);
+    assert_eq!(app.tabs[0].text, "éabc");
+}
+
+#[test]
+fn virtual_editing_rectangular_selection_is_not_mutated() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.virtual_preview = true;
+    let output = frame(&ctx, &mut app, vec![], false);
+    let row = output.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(row) if row.galley.job.text == "abcdefghij" => Some(row),
+        _ => None,
+    }).unwrap();
+    let start = row.pos + egui::vec2(row.galley.rows[0].glyphs[1].pos.x, row.galley.rows[0].rect().center().y);
+    let end = start + egui::vec2(25.0, row.galley.rows[0].rect().height());
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::ALT,
+    };
+    frame(&ctx, &mut app, vec![egui::Event::PointerMoved(start), button(start, true)], true);
+    frame(&ctx, &mut app, vec![egui::Event::PointerMoved(end)], true);
+    frame(&ctx, &mut app, vec![button(end, false)], true);
+    let original = app.tabs[0].text.to_string();
+    frame(&ctx, &mut app, vec![egui::Event::Text("x".into())], false);
     assert_eq!(app.tabs[0].text, original);
+    assert!(app.message.as_deref().is_some_and(|message| message.contains("Rectangular")));
+}
+
+#[test]
+fn virtual_editing_menu_undo_redo_and_clipboard() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.virtual_preview = true;
+    app.tabs[0].text = "original".into();
+    toolbar_frame(&ctx, &mut app, vec![]);
+    toolbar_frame(&ctx, &mut app, vec![egui::Event::Text("x".into())]);
+    click_edit(&ctx, &mut app, "Undo");
+    assert_eq!(app.tabs[0].text, "original");
+    click_edit(&ctx, &mut app, "Redo");
+    assert_eq!(app.tabs[0].text, "xoriginal");
+    toolbar_frame(&ctx, &mut app, vec![key_event(Key::A, Modifiers::COMMAND)]);
+    click_edit(&ctx, &mut app, "Cut");
+    assert_eq!(app.tabs[0].text, "");
+    let menu = open_edit(&ctx, &mut app);
+    let pos = find_label(&menu, "Paste");
+    let button = |pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+    };
+    toolbar_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(pos), button(true)]);
+    let output = toolbar_frame(&ctx, &mut app, vec![button(false)]);
+    assert!(output.viewport_output.values().any(|viewport| viewport.commands.iter()
+        .any(|command| matches!(command, egui::ViewportCommand::RequestPaste))));
+    toolbar_frame(&ctx, &mut app, vec![egui::Event::Paste("pasted".into())]);
+    assert_eq!(app.tabs[0].text, "pasted");
+}
+
+#[test]
+fn virtual_editing_goto_moves_caret_to_target() {
+    for wrap in [false, true] {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.virtual_preview = true;
+        app.tabs[0].word_wrap = wrap;
+        app.tabs[0].text = (0..100).map(|i| format!("line {i}\n")).collect::<String>().into();
+        goto_frame(&ctx, &mut app, vec![]);
+        app.open_goto();
+        app.tabs[0].goto_text = "80".into();
+        let output = goto_frame(&ctx, &mut app, vec![]);
+        goto_click(&ctx, &mut app, find_label(&output, "Go"));
+        goto_frame(&ctx, &mut app, vec![egui::Event::Text("x".into())]);
+        assert!(app.tabs[0].text.contains("\nxline 79\n"));
+        assert!(app.tabs[0].text.starts_with("line 0\n"));
+    }
+}
+
+#[test]
+fn virtual_editing_clears_stale_normal_undo_when_switching_back() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.tabs[0].text = "original".into();
+    goto_frame(&ctx, &mut app, vec![]);
+    goto_frame(&ctx, &mut app, vec![egui::Event::Text("n".into())]);
+    let output = goto_frame(&ctx, &mut app, vec![]);
+    let output = goto_click(&ctx, &mut app, find_label(&output, "Program"));
+    goto_click(&ctx, &mut app, find_label(&output, "Enable virtual preview"));
+    goto_frame(&ctx, &mut app, vec![egui::Event::Text("v".into())]);
+    let edited = app.tabs[0].text.to_string();
+    let output = goto_frame(&ctx, &mut app, vec![]);
+    let output = goto_click(&ctx, &mut app, find_label(&output, "Program"));
+    goto_click(&ctx, &mut app, find_label(&output, "Disable virtual preview"));
+    goto_frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)]);
+    assert_eq!(app.tabs[0].text, edited);
+}
+
+#[test]
+fn virtual_editing_keeps_wheel_scrolling_responsive() {
+    for wrap in [false, true] {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
+        let mut app = test_app();
+        app.virtual_preview = true;
+        app.tabs[0].word_wrap = wrap;
+        app.tabs[0].text = (0..10000).map(|i| format!("row {i:05}\n")).collect::<String>().into();
+        frame(&ctx, &mut app, vec![], false);
+        frame(&ctx, &mut app, vec![egui::Event::Text("x".into())], false);
+        let before = virtual_rows(&frame(&ctx, &mut app, vec![], false));
+        frame(&ctx, &mut app, vec![
+            egui::Event::PointerMoved(egui::pos2(200.0, 200.0)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -180.0),
+                phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel,
+                modifiers: Modifiers::NONE,
+            },
+        ], false);
+        let after = virtual_rows(&frame(&ctx, &mut app, vec![], false));
+        assert_ne!(before[0], after[0], "wrap={wrap}");
+    }
+}
+
+#[test]
+fn virtual_editing_save_preserves_crlf_and_undo_tracks_saved_state() {
+    let path = std::env::temp_dir().join(format!(
+        "rusted-virtual-save-{}-{}.txt", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    std::fs::write(&path, "first\r\nsecond\r\n").unwrap();
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.tabs.clear();
+    app.open_path(path.clone());
+    app.virtual_preview = true;
+    frame(&ctx, &mut app, vec![], false);
+    frame(&ctx, &mut app, vec![egui::Event::Text("x".into())], false);
+    app.save();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "xfirst\r\nsecond\r\n");
+    assert!(!app.tabs[0].dirty);
+    frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)], false);
+    assert!(app.tabs[0].dirty);
+    frame(&ctx, &mut app, vec![key_event(Key::Y, Modifiers::COMMAND)], false);
+    assert!(!app.tabs[0].dirty);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+#[ignore = "manual release-mode interactive editing profile"]
+fn profile_virtual_editing() {
+    let path = std::env::var_os("RUSTED_PROFILE_FILE").map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("test-large-file.txt"));
+    let sample = std::fs::read_to_string(path).expect("profile input must exist").replace("\r\n", "\n");
+    assert!(sample.is_ascii(), "same-length replacement profile requires ASCII input");
+    for copies in [1, 10] {
+        for search in [false, true] {
+            let ctx = egui::Context::default();
+            let mut app = test_app();
+            app.virtual_preview = true;
+            app.tabs[0].text = sample.repeat(copies).into();
+            app.tabs[0].saved_text = app.tabs[0].text.to_string();
+            if search {
+                app.tabs[0].filter_open = true;
+                app.tabs[0].filter_text = "response".into();
+                app.apply_search();
+            }
+            frame(&ctx, &mut app, vec![], false);
+            let total = app.tabs[0].text.line_count();
+            for (name, line) in [("start", 0), ("middle", total / 2), ("end", total.saturating_sub(2))] {
+                for replace in [false, true] {
+                    let revision = app.tabs[0].text.revision();
+                    app.tabs[0].preview.selection.move_to_line(revision, line);
+                    app.tabs[0].scroll_to_goto = Some(line);
+                    frame(&ctx, &mut app, vec![], false);
+                    frame(&ctx, &mut app, vec![], false);
+                    if replace {
+                        frame(&ctx, &mut app, vec![key_event(Key::ArrowRight, Modifiers::SHIFT)], false);
+                    }
+                    let mut samples = Vec::new();
+                    for _ in 0..5 {
+                        let start = Instant::now();
+                        frame(&ctx, &mut app, vec![egui::Event::Text("x".into())], false);
+                        samples.push(start.elapsed());
+                        frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)], false);
+                    }
+                    samples.sort();
+                    eprintln!("{} bytes search={search} {name} replace={replace} edit median {:?}, max {:?}", sample.len() * copies, samples[2], samples[4]);
+                    assert_eq!(app.tabs[0].text, app.tabs[0].saved_text);
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -527,7 +834,7 @@ fn virtual_preview_hidden_markers_preserve_text_and_show_real_endings() {
                     &shape.shape, egui::Shape::Circle(circle) if circle.fill == Color32::from_gray(140)
                 )).count();
                 let tabs = output.shapes.iter().filter(|shape| matches!(
-                    &shape.shape, egui::Shape::LineSegment { stroke, .. } if stroke.color == Color32::from_gray(140)
+                    &shape.shape, egui::Shape::LineSegment { points, stroke } if stroke.color == Color32::from_gray(140) && points[0].x != points[1].x
                 )).count();
                 let endings = output.shapes.iter().filter(|shape| matches!(
                     &shape.shape, egui::Shape::Text(text) if text.galley.job.text == "¶"

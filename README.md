@@ -6,7 +6,7 @@ A minimal, fast, cross-platform GUI text editor written in Rust (egui/eframe).
 
 The normal editor still lays out the entire document with egui's `TextEdit`,
 so large files can block the UI. Program > Enable virtual preview switches to
-an experimental read-only viewport that lays out only visible lines.
+an experimental editor that lays out only visible lines.
 Use Word wrap (or Ctrl+W) to wrap the preview. Wrapped scroll geometry is
 estimated for unvisited lines and refined as they are viewed, so the scrollbar
 and distant drag positions can shift. Resizing or changing the font rebuilds
@@ -25,15 +25,25 @@ empty row when the selection crosses it. The preview
 shows only the first 10 KiB (10,240 bytes) of a long line, with an ellipsis
 and a warning when the document contains truncated lines; mouse and
 rectangular selection cannot target the hidden remainder, although Ctrl+A
-copies it. The preview is read-only. The existing editor remains
+copies it. Typing, deletion, paste, cut, linear selection replacement and
+undo/redo are supported; tailing remains read-only. Rectangular selections
+are copy-only, and editing beyond the visible long-line boundary is blocked.
+Ctrl+A can still replace the entire document. The existing editor remains
 available via Program > Disable virtual preview. In the preview, Find results
 also wrap when Word wrap is enabled. Wrapped Find-result heights are estimated
 until viewed, so scrollbar positions can shift. Wrapped results show at most
 the first 10 KiB of each matching line, with an ellipsis.
+IME preedit is drawn as an overlay rather than reflowing wrapped text; IME
+surrounding-text deletion with a selection is not supported.
 
-The sparse document line index is rebuilt after text changes, including tail
-appends. Wrapped Find results in the normal editor can still require whole-result layout. Responsive
-editing, wrapping and tailing of 100 MB files are not yet established.
+Range edits and tail appends update the sparse document line index incrementally;
+arbitrary mutable access and whole-document replacement still invalidate it.
+The document remains a contiguous string, so edits can move the following text,
+and indexing an edited line can scan that entire line. Switching back to the
+normal editor clears its undo history for tabs changed in the virtual editor;
+the two editors have separate histories. Wrapped Find results in
+the normal editor can still require whole-result layout. Responsive editing,
+wrapping and tailing of 100 MB files are not yet established.
 
 To profile the optional local sample, run
 `cargo test --release --locked profile_large_file_editor -- --ignored --nocapture`.
@@ -47,6 +57,13 @@ Use `cargo test --release --locked profile_preview_rectangular_copy -- --ignored
 to measure a rectangular copy across 10,000 synthetic lines.
 Use `cargo test --release --locked profile_virtual_preview_long_lines -- --ignored --nocapture`
 to measure the preview with 10,000- and 100,000-byte synthetic lines.
+Use `cargo test --release --locked profile_document_edits -- --ignored --nocapture`
+to measure character-indexed and byte-range edits on the ASCII sample and a
+tenfold copy, plus edits within 10 KB, 100 KB and 10 MB lines. This measures
+the document model, not interactive editing.
+Use `cargo test --release --locked profile_virtual_editing -- --ignored --nocapture`
+to measure headless editing frames on the sample and a tenfold copy, with and
+without an active search.
 The normal-editor benchmark checks that wheel input changes the visible gutter lines and
 reports both the input frame and the subsequent scrolled frame. It measures
 headless egui frames, not GPU rendering or end-to-end UI latency.
@@ -181,12 +198,13 @@ Word wrap and hidden-character markers also apply to the filter results.
 File > Find / Replace (F4 or Ctrl+F) also offers Replace all, which uses the
 current Find text and case-sensitivity setting. An empty replacement deletes
 matches; an empty Find text does nothing. Replacements can be undone and are
-disabled while tailing. Find and Replace each offer a dropdown of their last
+disabled while tailing or using the virtual editor. Find and Replace each offer a dropdown of their last
 10 nonempty values, shared across tabs for the current session.
 The Find bar offers five background colors for matching lines, defaulting to Dark Green. Search replaces
 the previous highlights; changing the color updates the current highlights.
-Matching text is white. Editing a highlighted line clears its highlight until
-the next search; newly tailed matches are highlighted automatically. Dark Gray
+Matching text is white. In the normal editor, editing a highlighted line clears
+its highlight until the next search; the virtual editor updates edited lines
+and Find results immediately. Newly tailed matches are highlighted automatically. Dark Gray
 uses the normal editor background. The main editor is read-only while tailing.
 Double-click a search result to jump to its line, shown in yellow text.
 Use File > Go to line (Ctrl+G) to jump to a line and mark its line number white.
