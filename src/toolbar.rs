@@ -409,7 +409,7 @@ impl App {
             let mut action = None;
             let menu = ui.menu_button("Edit", |ui| {
                 let (can_undo, can_redo, selected) = if self.virtual_preview {
-                    (false, false, false)
+                    (false, false, self.tabs[self.active].preview.selection.has_selection())
                 } else {
                     self.edit_availability(ui)
                 };
@@ -444,10 +444,15 @@ impl App {
                 self.edit_menu_open = false;
             }
             if let Some(action) = action {
-                let tab_id = self.tabs[self.active].id;
-                let selection = self.editor_selection.take()
-                    .and_then(|(id, range)| if id == tab_id { Some(range) } else { None });
-                self.pending_edit = Some(PendingEdit { tab_id, action, selection, ready: false });
+                if self.virtual_preview && matches!(action, EditAction::Copy) {
+                    self.tabs[self.active].preview.selection.request_copy();
+                    self.focus_editor = true;
+                } else {
+                    let tab_id = self.tabs[self.active].id;
+                    let selection = self.editor_selection.take()
+                        .and_then(|(id, range)| if id == tab_id { Some(range) } else { None });
+                    self.pending_edit = Some(PendingEdit { tab_id, action, selection, ready: false });
+                }
                 ui.ctx().request_repaint();
             }
             ui.menu_button("Program", |ui| {

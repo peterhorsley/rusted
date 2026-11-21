@@ -10,6 +10,7 @@ mod virtual_preview;
 mod wrapped_preview;
 mod sparse_heights;
 mod virtual_filter;
+mod preview_selection;
 #[cfg(windows)]
 mod single_instance;
 #[cfg(test)]

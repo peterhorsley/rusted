@@ -1,5 +1,7 @@
 use crate::app::App;
 use crate::document::DocumentText;
+use crate::preview_selection::PreviewSelection;
+use crate::preview_selection::{self, DisplayedLine};
 use crate::sparse_heights::SparseHeights;
 use eframe::egui::{self, Color32, FontId, Key, Modifiers};
 use std::sync::Arc;
@@ -9,6 +11,7 @@ pub(crate) struct VirtualPreviewState {
     pub(crate) anchor: usize,
     pub(crate) was_wrapped: bool,
     wrap: Option<WrapIndex>,
+    pub(crate) selection: PreviewSelection,
 }
 
 #[derive(PartialEq)]
@@ -101,12 +104,17 @@ impl App {
         let mut end = std::mem::take(&mut tab.scroll_to_end);
         if focused {
             ui.input_mut(|input| {
-                if input.consume_key(Modifiers::NONE, Key::ArrowUp) { delta += row_height; }
-                if input.consume_key(Modifiers::NONE, Key::ArrowDown) { delta -= row_height; }
+                let selecting = input.events.iter().any(|event| matches!(
+                    event, egui::Event::Key { pressed: true, modifiers, key: Key::ArrowUp | Key::ArrowDown | Key::Home | Key::End, .. } if modifiers.shift
+                ));
+                if !tab.preview.selection.has_cursor() && !selecting {
+                    if input.consume_key(Modifiers::NONE, Key::ArrowUp) { delta += row_height; }
+                    if input.consume_key(Modifiers::NONE, Key::ArrowDown) { delta -= row_height; }
+                    if input.consume_key(Modifiers::COMMAND, Key::Home) { target_offset = Some(0.0); }
+                    if input.consume_key(Modifiers::COMMAND, Key::End) { end = true; }
+                }
                 if input.consume_key(Modifiers::NONE, Key::PageUp) { delta += area_height; }
                 if input.consume_key(Modifiers::NONE, Key::PageDown) { delta -= area_height; }
-                if input.consume_key(Modifiers::COMMAND, Key::Home) { target_offset = Some(0.0); }
-                if input.consume_key(Modifiers::COMMAND, Key::End) { end = true; }
             });
         }
         let mut jump = None;
@@ -124,7 +132,8 @@ impl App {
             target_offset = Some((index.prefix(total) as f32 * row_height - area_height).max(0.0));
         }
         if let Some(line) = jump {
-            target_offset = Some(index.prefix(line.min(total - 1)) as f32 * row_height);
+            let bottom = (index.prefix(total) as f32 * row_height - area_height).max(0.0);
+            target_offset = Some((index.prefix(line.min(total - 1)) as f32 * row_height).min(bottom));
         }
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt(("wrapped_virtual_scroll", tab.id))
@@ -150,7 +159,7 @@ impl App {
                     }
                     let galley = layout_line(ui, text, truncated, &font, width, color);
                     index.set_rows(line, galley.rows.len());
-                    rows.push((line, y, galley));
+                    rows.push((line, y, galley, text.len()));
                 }
             }
             ui.set_min_size(egui::vec2(ui.available_width(), index.prefix(total) as f32 * row_height));
@@ -159,24 +168,27 @@ impl App {
             let text_clip = egui::Rect::from_min_max(
                 egui::pos2((clip.left() + gutter_width).min(clip.right()), clip.top()), clip.max,
             );
+            let rows = rows.into_iter().map(|(line, y, galley, text_len)| DisplayedLine {
+                line, pos: egui::pos2(origin.x + gutter_width, origin.y + y), galley, text_len,
+            }).collect::<Vec<_>>();
+            if let Some(line) = preview_selection::show(ui, &mut tab.text, &mut tab.preview.selection, &rows, text_clip, &font, width, focus_id, focus) {
+                tab.scroll_to_goto = Some(line);
+                ui.ctx().request_repaint();
+            }
             let painter = ui.painter();
             let text_painter = painter.with_clip_rect(text_clip);
-            for (_, y, galley) in &rows {
-                text_painter.galley(egui::pos2(origin.x + gutter_width, origin.y + y), galley.clone(), color);
+            for row in &rows {
+                text_painter.galley(row.pos, row.galley.clone(), color);
             }
             let gutter = egui::Rect::from_min_max(
                 clip.min, egui::pos2((clip.left() + gutter_width).min(clip.right()), clip.bottom()),
             );
             painter.rect_filled(gutter, 0.0, ui.visuals().extreme_bg_color);
-            for (line, y, _) in rows {
+            for row in rows {
                 painter.text(
-                    egui::pos2(gutter.right() - char_width, origin.y + y),
-                    egui::Align2::RIGHT_TOP, (line + 1).to_string(), font.clone(), Color32::from_gray(110),
+                    egui::pos2(gutter.right() - char_width, row.pos.y),
+                    egui::Align2::RIGHT_TOP, (row.line + 1).to_string(), font.clone(), Color32::from_gray(110),
                 );
-            }
-            let response = ui.interact(clip, focus_id, egui::Sense::click());
-            if response.clicked() || focus {
-                response.request_focus();
             }
             if delta != 0.0 {
                 ui.scroll_with_delta(egui::vec2(0.0, delta));

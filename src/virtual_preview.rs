@@ -1,9 +1,10 @@
 use crate::app::App;
+use crate::preview_selection::{self, DisplayedLine};
 use eframe::egui::{self, Color32, FontId, Key, Modifiers};
 
 impl App {
     pub(crate) fn virtual_preview_ui(&mut self, ui: &mut egui::Ui) {
-        ui.label("Virtual preview: read-only, no selection, search highlighting or hidden markers.");
+        ui.label("Virtual preview: read-only, no search highlighting or hidden markers.");
         ui.label("Long lines and wrapped Find results truncate at 2048 bytes.");
         if self.tabs[self.active].word_wrap {
             self.wrapped_preview_ui(ui);
@@ -27,14 +28,19 @@ impl App {
         tab.preview.was_wrapped = false;
         if focused {
             ui.input_mut(|input| {
-                if input.consume_key(Modifiers::NONE, Key::ArrowUp) { delta += row_height; }
-                if input.consume_key(Modifiers::NONE, Key::ArrowDown) { delta -= row_height; }
+                let selecting = input.events.iter().any(|event| matches!(
+                    event, egui::Event::Key { pressed: true, modifiers, key: Key::ArrowUp | Key::ArrowDown | Key::Home | Key::End, .. } if modifiers.shift
+                ));
+                if !tab.preview.selection.has_cursor() && !selecting {
+                    if input.consume_key(Modifiers::NONE, Key::ArrowUp) { delta += row_height; }
+                    if input.consume_key(Modifiers::NONE, Key::ArrowDown) { delta -= row_height; }
+                    if input.consume_key(Modifiers::COMMAND, Key::Home) { target_offset = Some(0.0); }
+                    if input.consume_key(Modifiers::COMMAND, Key::End) {
+                        target_offset = Some((total as f32 * row_height - area_height).max(0.0));
+                    }
+                }
                 if input.consume_key(Modifiers::NONE, Key::PageUp) { delta += area_height; }
                 if input.consume_key(Modifiers::NONE, Key::PageDown) { delta -= area_height; }
-                if input.consume_key(Modifiers::COMMAND, Key::Home) { target_offset = Some(0.0); }
-                if input.consume_key(Modifiers::COMMAND, Key::End) {
-                    target_offset = Some((total as f32 * row_height - area_height).max(0.0));
-                }
             });
         }
         let scroll_end = std::mem::take(&mut tab.scroll_to_end);
@@ -78,7 +84,7 @@ impl App {
                     };
                     let galley = ui.fonts_mut(|fonts| fonts.layout_no_wrap(shown, font.clone(), color));
                     max_width = max_width.max(galley.size().x);
-                    rows.push((first + line, galley));
+                    rows.push((first + line, galley, text.len()));
                 }
             }
             ui.ctx().data_mut(|data| data.insert_temp(width_id, max_width));
@@ -91,11 +97,18 @@ impl App {
             let text_clip = egui::Rect::from_min_max(
                 egui::pos2((clip.left() + gutter_width).min(clip.right()), clip.top()), clip.max,
             );
+            let rows = rows.into_iter().map(|(line, galley, text_len)| DisplayedLine {
+                line, pos: egui::pos2(origin.x + gutter_width, origin.y + line as f32 * row_height),
+                galley, text_len,
+            }).collect::<Vec<_>>();
+            if let Some(line) = preview_selection::show(ui, &mut tab.text, &mut tab.preview.selection, &rows, text_clip, &font, f32::INFINITY, focus_id, focus) {
+                tab.scroll_to_goto = Some(line);
+                ui.ctx().request_repaint();
+            }
             let painter = ui.painter();
             let text_painter = painter.with_clip_rect(text_clip);
-            for (line, galley) in rows {
-                let y = origin.y + line as f32 * row_height;
-                text_painter.galley(egui::pos2(origin.x + gutter_width, y), galley, color);
+            for row in &rows {
+                text_painter.galley(row.pos, row.galley.clone(), color);
             }
             let gutter = egui::Rect::from_min_max(
                 clip.min, egui::pos2((clip.left() + gutter_width).min(clip.right()), clip.bottom()),
@@ -110,10 +123,6 @@ impl App {
                     font.clone(),
                     Color32::from_gray(110),
                 );
-            }
-            let response = ui.interact(clip, focus_id, egui::Sense::click());
-            if response.clicked() || focus {
-                response.request_focus();
             }
             if delta != 0.0 {
                 ui.scroll_with_delta(egui::vec2(0.0, delta));

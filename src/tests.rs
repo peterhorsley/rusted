@@ -471,6 +471,313 @@ fn virtual_preview_layouts_only_viewport_and_navigates() {
 }
 
 #[test]
+fn virtual_preview_linear_mouse_selection_copies_across_unicode_lines() {
+    for wrap in [false, true] {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.virtual_preview = true;
+        app.tabs[0].word_wrap = wrap;
+        app.tabs[0].text = "aé😀z\nsecond\nthird".into();
+        let output = frame(&ctx, &mut app, vec![], false);
+        let find = |text: &str| output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(row) if row.galley.job.text == text => Some(row),
+            _ => None,
+        }).unwrap();
+        let first = find("aé😀z");
+        let last = find("third");
+        let start = first.pos + egui::vec2(first.galley.rows[0].glyphs[1].pos.x, first.galley.rows[0].rect().center().y);
+        let end = last.pos + egui::vec2(last.galley.rows[0].glyphs[2].pos.x, last.galley.rows[0].rect().center().y);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(start), button(start, true)], false);
+        let selected = frame(&ctx, &mut app, vec![egui::Event::PointerMoved(end)], false);
+        assert!(selected.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Rect(rect) if rect.fill == ctx.style_of(ctx.theme()).visuals.selection.bg_fill
+        )), "selection was not painted, wrap={wrap}");
+        frame(&ctx, &mut app, vec![button(end, false)], false);
+        let copied = frame(&ctx, &mut app, vec![egui::Event::Copy], false);
+        assert!(copied.platform_output.commands.iter().any(|command| matches!(
+            command, egui::OutputCommand::CopyText(text) if text == "é😀z\nsecond\nth"
+        )), "wrap={wrap}: {:?}", copied.platform_output.commands);
+    }
+}
+
+#[test]
+fn virtual_preview_select_all_copies_complete_document_including_long_lines() {
+    for wrap in [false, true] {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.virtual_preview = true;
+        app.tabs[0].word_wrap = wrap;
+        let text = format!("head\n{}😀\ntail", "long".repeat(2000));
+        app.tabs[0].text = text.clone().into();
+        frame(&ctx, &mut app, vec![], false);
+        frame(&ctx, &mut app, vec![key_event(Key::A, Modifiers::COMMAND)], false);
+        let output = frame(&ctx, &mut app, vec![egui::Event::Copy], false);
+        assert!(output.platform_output.commands.iter().any(|command| matches!(
+            command, egui::OutputCommand::CopyText(copied) if copied == &text
+        )), "wrap={wrap}");
+    }
+}
+
+#[test]
+fn virtual_preview_keyboard_extends_selection_across_lines() {
+    for wrap in [false, true] {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.virtual_preview = true;
+        app.tabs[0].word_wrap = wrap;
+        app.tabs[0].text = "abcd\nABCD\nlast".into();
+        let output = frame(&ctx, &mut app, vec![], false);
+        let line = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(row) if row.galley.job.text == "abcd" => Some(row),
+            _ => None,
+        }).unwrap();
+        let pos = line.pos + egui::vec2(line.galley.rows[0].glyphs[1].pos.x, line.galley.rows[0].rect().center().y);
+        let button = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(pos), button(true)], false);
+        frame(&ctx, &mut app, vec![button(false)], false);
+        frame(&ctx, &mut app, vec![key_event(Key::ArrowDown, Modifiers::SHIFT)], false);
+        frame(&ctx, &mut app, vec![key_event(Key::ArrowRight, Modifiers::SHIFT)], false);
+        let output = frame(&ctx, &mut app, vec![egui::Event::Copy], false);
+        assert!(output.platform_output.commands.iter().any(|command| matches!(
+            command, egui::OutputCommand::CopyText(text) if text == "bcd\nAB"
+        )), "wrap={wrap}: {:?}", output.platform_output.commands);
+        frame(&ctx, &mut app, vec![key_event(Key::End, Modifiers::COMMAND | Modifiers::SHIFT)], false);
+        frame(&ctx, &mut app, vec![], false);
+        let output = frame(&ctx, &mut app, vec![egui::Event::Copy], false);
+        assert!(output.platform_output.commands.iter().any(|command| matches!(
+            command, egui::OutputCommand::CopyText(text) if text == "bcd\nABCD\nlast"
+        )), "wrap={wrap}: {:?}", output.platform_output.commands);
+    }
+}
+
+#[test]
+fn virtual_preview_edit_menu_copies_selection_without_editing() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.virtual_preview = true;
+    toolbar_frame(&ctx, &mut app, vec![]);
+    toolbar_frame(&ctx, &mut app, vec![key_event(Key::A, Modifiers::COMMAND)]);
+    let menu = open_edit(&ctx, &mut app);
+    let pos = find_label(&menu, "Copy");
+    let button = |pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+    };
+    toolbar_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(pos), button(true)]);
+    let output = toolbar_frame(&ctx, &mut app, vec![button(false)]);
+    assert!(output.platform_output.commands.iter().any(|command| matches!(
+        command, egui::OutputCommand::CopyText(text) if text == &app.tabs[0].text.to_string()
+    )), "{:?}", output.platform_output.commands);
+}
+
+#[test]
+fn virtual_preview_selection_survives_tail_append_but_not_other_changes() {
+    use std::io::Write;
+    let path = std::env::temp_dir().join(format!(
+        "rusted-preview-selection-tail-{}-{}.txt", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    std::fs::write(&path, "original\n").unwrap();
+    let mut writer = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.virtual_preview = true;
+    app.tabs.clear();
+    app.open_startup_file(path.clone(), true);
+    frame(&ctx, &mut app, vec![], false);
+    frame(&ctx, &mut app, vec![key_event(Key::A, Modifiers::COMMAND)], false);
+    writer.write_all(b"appended\n").unwrap();
+    assert!(crate::app::read_tail(&mut app.tabs[0], &path));
+    let output = frame(&ctx, &mut app, vec![egui::Event::Copy], false);
+    assert!(output.platform_output.commands.iter().any(|command| matches!(
+        command, egui::OutputCommand::CopyText(text) if text == "original\n"
+    )));
+    app.tabs[0].text = "replacement".into();
+    writer.write_all(b"more\n").unwrap();
+    assert!(crate::app::read_tail(&mut app.tabs[0], &path));
+    frame(&ctx, &mut app, vec![], false);
+    assert!(!app.tabs[0].preview.selection.has_selection());
+    drop(writer);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn virtual_preview_keyboard_selects_unicode_and_scrolls_to_document_end() {
+    for wrap in [false, true] {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
+        let mut app = test_app();
+        app.virtual_preview = true;
+        app.tabs[0].word_wrap = wrap;
+        app.tabs[0].text = format!("é😀z\n{}", (0..1000).map(|i| format!("row {i:04}\n")).collect::<String>()).into();
+        let output = frame(&ctx, &mut app, vec![], false);
+        let line = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(row) if row.galley.job.text == "é😀z" => Some(row),
+            _ => None,
+        }).unwrap();
+        let pos = line.pos + egui::vec2(0.0, line.galley.rows[0].rect().center().y);
+        let button = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(pos), button(true)], false);
+        frame(&ctx, &mut app, vec![button(false)], false);
+        frame(&ctx, &mut app, vec![key_event(Key::ArrowRight, Modifiers::SHIFT)], false);
+        frame(&ctx, &mut app, vec![key_event(Key::ArrowRight, Modifiers::SHIFT)], false);
+        let output = frame(&ctx, &mut app, vec![egui::Event::Copy], false);
+        assert!(output.platform_output.commands.iter().any(|command| matches!(
+            command, egui::OutputCommand::CopyText(text) if text == "é😀"
+        )), "wrap={wrap}");
+        frame(&ctx, &mut app, vec![key_event(Key::End, Modifiers::COMMAND | Modifiers::SHIFT)], false);
+        let output = frame(&ctx, &mut app, vec![], false);
+        assert!(virtual_rows(&output).iter().any(|text| text == "row 0999"), "wrap={wrap}: {:?}", virtual_rows(&output));
+    }
+}
+
+#[test]
+fn virtual_preview_drag_selection_autoscrolls() {
+    for wrap in [false, true] {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
+        let mut app = test_app();
+        app.virtual_preview = true;
+        app.tabs[0].word_wrap = wrap;
+        app.tabs[0].text = (0..1000).map(|i| format!("row {i:04}\n")).collect::<String>().into();
+        let output = frame(&ctx, &mut app, vec![], false);
+        let line = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(row) if row.galley.job.text == "row 0000" => Some(row),
+            _ => None,
+        }).unwrap();
+        let start = line.pos + egui::vec2(0.0, line.galley.rows[0].rect().center().y);
+        let end = egui::pos2(start.x + 30.0, 660.0);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(start), button(start, true)], false);
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(end)], false);
+        for _ in 0..15 {
+            frame(&ctx, &mut app, vec![], false);
+        }
+        frame(&ctx, &mut app, vec![button(end, false)], false);
+        let output = frame(&ctx, &mut app, vec![egui::Event::Copy], false);
+        let copied = output.platform_output.commands.iter().find_map(|command| match command {
+            egui::OutputCommand::CopyText(text) => Some(text),
+            _ => None,
+        }).unwrap();
+        assert!(copied.starts_with("row 0000\n") && copied.lines().count() > 40,
+            "wrap={wrap}, selected {} lines", copied.lines().count());
+    }
+}
+
+#[test]
+fn virtual_preview_rectangular_selection_copies_offscreen_rows() {
+    for wrap in [false, true] {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
+        let mut app = test_app();
+        app.virtual_preview = true;
+        app.tabs[0].word_wrap = wrap;
+        app.tabs[0].text = (0..1000).map(|i| format!("row {i:04}\n")).collect::<String>().into();
+        let output = frame(&ctx, &mut app, vec![], false);
+        let line = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(row) if row.galley.job.text == "row 0000" => Some(row),
+            _ => None,
+        }).unwrap();
+        let start = line.pos + egui::vec2(0.0, line.galley.rows[0].rect().center().y);
+        let end = egui::pos2(line.pos.x + line.galley.rows[0].glyphs[3].pos.x, 660.0);
+        let modifiers = Modifiers { alt: true, ..Modifiers::NONE };
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers,
+        };
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(start), button(start, true)], true);
+        frame(&ctx, &mut app, vec![egui::Event::PointerMoved(end)], true);
+        for _ in 0..15 {
+            frame(&ctx, &mut app, vec![], true);
+        }
+        frame(&ctx, &mut app, vec![button(end, false)], true);
+        let output = frame(&ctx, &mut app, vec![egui::Event::Copy], false);
+        let copied = output.platform_output.commands.iter().find_map(|command| match command {
+            egui::OutputCommand::CopyText(text) => Some(text),
+            _ => None,
+        }).unwrap();
+        assert!(copied.lines().count() > 40 && copied.lines().all(|line| line == "row"),
+            "wrap={wrap}, selected {} lines", copied.lines().count());
+    }
+}
+
+#[test]
+fn virtual_preview_rectangular_selection_copies_columns_after_tabs() {
+    for scale in [1.0, 1.25] {
+        for wrap in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(scale);
+            let mut app = test_app();
+            app.virtual_preview = true;
+            app.tabs[0].word_wrap = wrap;
+            app.tabs[0].text = "prefix\tABCDEFG\nprefix\tABCDEFG".into();
+            let output = frame(&ctx, &mut app, vec![], false);
+            let lines = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(row) if row.galley.job.text == "prefix\tABCDEFG" => Some(row),
+                _ => None,
+            }).collect::<Vec<_>>();
+            assert_eq!(lines.len(), 2);
+            let point = |line: usize, glyph: usize| {
+                let row = &lines[line].galley.rows[0];
+                lines[line].pos + egui::vec2(row.glyphs[glyph].pos.x, row.rect().center().y)
+            };
+            let (start, end) = (point(0, 8), point(1, 11));
+            let alt = Modifiers { alt: true, ..Modifiers::NONE };
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: alt,
+            };
+            frame(&ctx, &mut app, vec![egui::Event::PointerMoved(start), button(start, true)], true);
+            frame(&ctx, &mut app, vec![egui::Event::PointerMoved(end)], true);
+            frame(&ctx, &mut app, vec![button(end, false)], true);
+            let output = frame(&ctx, &mut app, vec![egui::Event::Copy], false);
+            assert!(output.platform_output.commands.iter().any(|command| matches!(
+                command, egui::OutputCommand::CopyText(text) if text == "BCD\nBCD"
+            )), "wrap={wrap} scale={scale}: {:?}", output.platform_output.commands);
+        }
+    }
+}
+
+#[test]
+fn virtual_preview_rectangular_selection_spans_wrapped_visual_rows() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.virtual_preview = true;
+    app.tabs[0].word_wrap = true;
+    let text = "0123456789".repeat(30);
+    app.tabs[0].text = text.clone().into();
+    let output = frame(&ctx, &mut app, vec![], false);
+    let line = output.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(row) if row.galley.job.text == text => Some(row),
+        _ => None,
+    }).unwrap();
+    assert!(line.galley.rows.len() > 2);
+    let point = |row_index: usize, glyph: usize| {
+        let row = &line.galley.rows[row_index];
+        line.pos + egui::vec2(row.pos.x + row.glyphs[glyph].pos.x, row.rect().center().y)
+    };
+    let expected = line.galley.rows[..3].iter().map(|row| row.glyphs[2..5].iter().map(|g| g.chr).collect::<String>()).collect::<Vec<_>>().join("\n");
+    let (start, end) = (point(0, 2), point(2, 5));
+    let alt = Modifiers { alt: true, ..Modifiers::NONE };
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Primary, pressed, modifiers: alt,
+    };
+    frame(&ctx, &mut app, vec![egui::Event::PointerMoved(start), button(start, true)], true);
+    frame(&ctx, &mut app, vec![egui::Event::PointerMoved(end)], true);
+    frame(&ctx, &mut app, vec![button(end, false)], true);
+    let output = frame(&ctx, &mut app, vec![egui::Event::Copy], false);
+    assert!(output.platform_output.commands.iter().any(|command| matches!(
+        command, egui::OutputCommand::CopyText(text) if text == &expected
+    )), "expected {expected:?}: {:?}", output.platform_output.commands);
+}
+
+#[test]
 fn virtual_preview_truncates_long_lines_without_losing_following_rows() {
     let ctx = egui::Context::default();
     let mut app = test_app();
@@ -527,6 +834,88 @@ fn virtual_preview_scrollbar_drag_changes_visible_content() {
     frame(&ctx, &mut app, vec![button(end, false)], false);
     let rows = virtual_rows(&frame(&ctx, &mut app, vec![], false));
     assert!(rows[0].as_str() > "row 01000", "scrollbar drag did not navigate: {rows:?}");
+}
+
+#[test]
+fn virtual_preview_scrollbar_drag_preserves_selection() {
+    for wrap in [false, true] {
+        for rectangular in [false, true] {
+            let ctx = egui::Context::default();
+            let mut app = test_app();
+            app.virtual_preview = true;
+            app.tabs[0].word_wrap = wrap;
+            app.tabs[0].text = (0..10000).map(|i| format!("row {i:05} sample\n")).collect::<String>().into();
+            let output = frame(&ctx, &mut app, vec![], false);
+            let line = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(row) if row.galley.job.text == "row 00000 sample" => Some(row),
+                _ => None,
+            }).unwrap();
+            let start = line.pos + egui::vec2(line.galley.rows[0].glyphs[0].pos.x, line.galley.rows[0].rect().center().y);
+            let end = line.pos + egui::vec2(line.galley.rows[0].glyphs[3].pos.x, line.galley.rows[0].rect().center().y);
+            let modifiers = Modifiers { alt: rectangular, ..Modifiers::NONE };
+            let select_button = |pos, pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers,
+            };
+            frame(&ctx, &mut app, vec![egui::Event::PointerMoved(start), select_button(start, true)], rectangular);
+            frame(&ctx, &mut app, vec![egui::Event::PointerMoved(end)], rectangular);
+            frame(&ctx, &mut app, vec![select_button(end, false)], rectangular);
+            assert!(app.tabs[0].preview.selection.has_selection());
+            let scrollbar_start = egui::pos2(795.0, 55.0);
+            let scrollbar_end = egui::pos2(795.0, 450.0);
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            };
+            frame(&ctx, &mut app, vec![egui::Event::PointerMoved(scrollbar_start), button(scrollbar_start, true)], false);
+            assert!(app.tabs[0].preview.selection.has_selection(), "selection lost on scrollbar press: wrap={wrap}, rectangular={rectangular}");
+            frame(&ctx, &mut app, vec![egui::Event::PointerMoved(scrollbar_end)], false);
+            frame(&ctx, &mut app, vec![button(scrollbar_end, false)], false);
+            assert!(app.status.1 > 1000, "scrollbar failed to navigate: wrap={wrap}");
+            app.tabs[0].preview.selection.request_copy();
+            let output = frame(&ctx, &mut app, vec![], false);
+            assert!(output.platform_output.commands.iter().any(|command| matches!(
+                command, egui::OutputCommand::CopyText(text) if text == "row"
+            )), "selection changed after scrollbar drag: wrap={wrap}, rectangular={rectangular}: {:?}", output.platform_output.commands);
+        }
+    }
+}
+
+#[test]
+fn virtual_preview_horizontal_scrollbar_preserves_selection() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.virtual_preview = true;
+    let text = format!("row {}\n", "wide text ".repeat(120));
+    app.tabs[0].text = text.clone().into();
+    let output = frame(&ctx, &mut app, vec![], false);
+    let line = output.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(row) if row.galley.job.text.starts_with("row wide") => Some(row),
+        _ => None,
+    }).unwrap();
+    let x_before = line.pos.x;
+    let start = line.pos + egui::vec2(line.galley.rows[0].glyphs[0].pos.x, line.galley.rows[0].rect().center().y);
+    let end = line.pos + egui::vec2(line.galley.rows[0].glyphs[3].pos.x, line.galley.rows[0].rect().center().y);
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+    };
+    frame(&ctx, &mut app, vec![egui::Event::PointerMoved(start), button(start, true)], false);
+    frame(&ctx, &mut app, vec![egui::Event::PointerMoved(end)], false);
+    frame(&ctx, &mut app, vec![button(end, false)], false);
+    let scrollbar_start = egui::pos2(60.0, 595.0);
+    let scrollbar_end = egui::pos2(500.0, 595.0);
+    frame(&ctx, &mut app, vec![egui::Event::PointerMoved(scrollbar_start), button(scrollbar_start, true)], false);
+    assert!(app.tabs[0].preview.selection.has_selection());
+    frame(&ctx, &mut app, vec![egui::Event::PointerMoved(scrollbar_end)], false);
+    frame(&ctx, &mut app, vec![button(scrollbar_end, false)], false);
+    app.tabs[0].preview.selection.request_copy();
+    let output = frame(&ctx, &mut app, vec![], false);
+    let line = output.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(row) if row.galley.job.text.starts_with("row wide") => Some(row),
+        _ => None,
+    }).unwrap();
+    assert!(line.pos.x < x_before, "horizontal scrollbar did not move");
+    assert!(output.platform_output.commands.iter().any(|command| matches!(
+        command, egui::OutputCommand::CopyText(text) if text == "row"
+    )), "selection changed after horizontal scrollbar drag");
 }
 
 #[test]

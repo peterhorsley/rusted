@@ -109,6 +109,17 @@ impl DocumentText {
         index.get_or_insert_with(|| LineIndex::new(text)).line_start_char(text, line)
     }
 
+    pub(crate) fn line_range(&mut self, line: usize) -> Option<Range<usize>> {
+        let (text, index) = (&self.text, &mut self.index);
+        let index = index.get_or_insert_with(|| LineIndex::new(text));
+        let start = index.line_start_byte(text, line)?;
+        let end = match index.long_lines.binary_search_by_key(&line, |&(line, _)| line) {
+            Ok(i) => index.long_lines[i].1,
+            Err(_) => start + text[start..].find('\n').unwrap_or(text.len() - start),
+        };
+        Some(start..end)
+    }
+
     pub(crate) fn preview_lines_from(&mut self, line: usize) -> Option<PreviewLines<'_>> {
         let (text, index) = (&self.text, &mut self.index);
         let index = index.get_or_insert_with(|| LineIndex::new(text));

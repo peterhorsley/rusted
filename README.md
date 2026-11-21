@@ -12,10 +12,15 @@ estimated for unvisited lines and refined as they are viewed, so the scrollbar
 and distant drag positions can shift. Resizing or changing the font rebuilds
 that geometry, retaining the current logical line.
 Use the wheel, scrollbar, arrow keys, Page Up/Down, Ctrl+Home/End or Go to line
-to navigate. Find results can be searched and opened, and tailing still reads
-the original file; the preview does not show search highlights, selection,
-or hidden characters. It shows only the first 2048 bytes of a
-long line, with an ellipsis, and is not an editor. The existing editor remains
+to navigate. Drag to select text, or Alt-drag for rectangular selection;
+Shift with arrow keys or Home/End extends a linear selection. Ctrl+A selects
+the whole document, and Ctrl+C or Edit > Copy copies it. Rectangular selection
+uses visual rows when wrapped and can take time to copy across many lines.
+Find results can be searched and opened, and tailing still reads the original
+file. The preview does not show search highlights or hidden characters. It
+shows only the first 2048 bytes of a long line, with an ellipsis; mouse and
+rectangular selection cannot target the hidden remainder, although Ctrl+A
+copies it. The preview is read-only. The existing editor remains
 available via Program > Disable virtual preview. In the preview, Find results
 also wrap when Word wrap is enabled. Wrapped Find-result heights are estimated
 until viewed, so scrollbar positions can shift. Wrapped results show at most
@@ -33,6 +38,8 @@ Use `cargo test --release --locked profile_wrapped_virtual_preview -- --ignored 
 to measure the wrapped preview.
 Use `cargo test --release --locked profile_preview_wrapped_find -- --ignored --nocapture`
 to measure the wrapped Find results.
+Use `cargo test --release --locked profile_preview_rectangular_copy -- --ignored --nocapture`
+to measure a rectangular copy across 10,000 synthetic lines.
 The normal-editor benchmark checks that wheel input changes the visible gutter lines and
 reports both the input frame and the subsequent scrolled frame. It measures
 headless egui frames, not GPU rendering or end-to-end UI latency.

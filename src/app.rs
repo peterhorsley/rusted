@@ -293,7 +293,9 @@ pub(crate) fn read_tail(tab: &mut Tab, path: &Path) -> bool {
         return false;
     }
     let s = if tab.crlf { s.replace("\r\n", "\n") } else { s };
+    let previous_revision = tab.text.revision();
     tab.text.push_str(&s);
+    tab.preview.selection.preserve_after_append(previous_revision, tab.text.revision());
     tab.saved_text.push_str(&s);
     tab.disk_len += buf.len() as u64;
     true
