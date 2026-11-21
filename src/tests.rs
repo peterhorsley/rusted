@@ -411,11 +411,15 @@ fn document_line_index_tracks_unicode_and_edits() {
 
 #[test]
 fn virtual_preview_line_index_handles_long_unicode_lines_and_mutation() {
-    let long = format!("{}😀end", "x".repeat(2047));
+    let limit = crate::document::MAX_PREVIEW_LINE_BYTES;
+    let long = format!("{}😀end", "x".repeat(limit - 1));
     let text = format!("{}\n{long}\nafter\n", "short\n".repeat(260));
     let mut document = DocumentText::from(text);
     let rows = document.preview_lines_from(259).unwrap().collect::<Vec<_>>();
-    assert_eq!(rows, vec![("short", false), ("", false), (&long[..2047], true), ("after", false), ("", false)]);
+    assert_eq!(rows, vec![("short", false), ("", false), (&long[..limit - 1], true), ("after", false), ("", false)]);
+    assert_eq!(document.line_start_char(261), Some(260 * 6 + 1));
+    assert_eq!(document.line_start_char(262), Some(260 * 6 + 1 + long.chars().count() + 1));
+    assert_eq!(document.line_start_char(263), Some(260 * 6 + 1 + long.chars().count() + 1 + "after\n".len()));
     assert!(document.preview_lines_from(264).is_none());
     document.push_str("tail");
     assert_eq!(document.preview_lines_from(263).unwrap().collect::<Vec<_>>(), vec![("tail", false)]);
@@ -510,7 +514,7 @@ fn virtual_preview_select_all_copies_complete_document_including_long_lines() {
         let mut app = test_app();
         app.virtual_preview = true;
         app.tabs[0].word_wrap = wrap;
-        let text = format!("head\n{}😀\ntail", "long".repeat(2000));
+        let text = format!("head\n{}😀\ntail", "long".repeat(crate::document::MAX_PREVIEW_LINE_BYTES / 4 + 1));
         app.tabs[0].text = text.clone().into();
         frame(&ctx, &mut app, vec![], false);
         frame(&ctx, &mut app, vec![key_event(Key::A, Modifiers::COMMAND)], false);
@@ -782,15 +786,79 @@ fn virtual_preview_truncates_long_lines_without_losing_following_rows() {
     let ctx = egui::Context::default();
     let mut app = test_app();
     app.virtual_preview = true;
-    app.tabs[0].text = format!("{}😀end\nrow after", "x".repeat(2047) + &"y".repeat(100_000)).into();
+    let limit = crate::document::MAX_PREVIEW_LINE_BYTES;
+    app.tabs[0].text = format!("{}😀end\nrow after", "x".repeat(limit - 1) + &"y".repeat(100_000)).into();
     let output = frame(&ctx, &mut app, vec![], false);
     let shown = output.shapes.iter().find_map(|shape| match &shape.shape {
         egui::Shape::Text(text) if text.galley.job.text.starts_with("xxxx") => Some(&text.galley.job.text),
         _ => None,
     }).unwrap();
     assert!(shown.ends_with('…'));
-    assert_eq!(shown.len(), 2048 + '…'.len_utf8());
+    assert_eq!(shown.len(), limit + '…'.len_utf8());
     assert!(virtual_rows(&output).contains(&"row after".to_owned()));
+}
+
+#[test]
+fn virtual_preview_warns_only_when_lines_exceed_limit_and_keeps_full_text() {
+    let limit = crate::document::MAX_PREVIEW_LINE_BYTES;
+    for wrap in [false, true] {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.virtual_preview = true;
+        app.tabs[0].word_wrap = wrap;
+        app.tabs[0].text = "x".repeat(limit).into();
+        let warning = |output: &egui::FullOutput| output.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Text(text) if text.galley.job.text.starts_with("Warning: lines over ")
+        ));
+        let output = frame(&ctx, &mut app, vec![], false);
+        assert!(!warning(&output), "line at the limit is not truncated");
+        let full = format!("{}😀marker", "x".repeat(limit - 1));
+        app.tabs[0].text = full.clone().into();
+        let output = frame(&ctx, &mut app, vec![], false);
+        assert!(warning(&output), "wrap={wrap}");
+        let shown = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text.starts_with("xxxx") => Some(&text.galley.job.text),
+            _ => None,
+        }).unwrap();
+        assert_eq!(shown, &format!("{}…", "x".repeat(limit - 1)));
+        app.tabs[0].filter_open = true;
+        app.tabs[0].filter_text = "marker".into();
+        app.apply_search();
+        assert_eq!(app.tabs[0].filter.results.len(), 1);
+        frame(&ctx, &mut app, vec![key_event(Key::A, Modifiers::COMMAND)], false);
+        let output = frame(&ctx, &mut app, vec![egui::Event::Copy], false);
+        assert!(output.platform_output.commands.iter().any(|command| matches!(
+            command, egui::OutputCommand::CopyText(text) if text == &full
+        )), "wrap={wrap}");
+        app.tabs[0].text = "short".into();
+        assert!(!warning(&frame(&ctx, &mut app, vec![], false)), "warning must clear after replacing the text");
+    }
+}
+
+#[test]
+fn virtual_preview_warns_when_tail_extends_line_past_limit() {
+    use std::io::Write;
+    let path = std::env::temp_dir().join(format!(
+        "rusted-preview-long-tail-{}-{}.txt", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    std::fs::write(&path, "x".repeat(crate::document::MAX_PREVIEW_LINE_BYTES)).unwrap();
+    let mut writer = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.virtual_preview = true;
+    app.tabs.clear();
+    app.open_startup_file(path.clone(), true);
+    let warning = |output: &egui::FullOutput| output.shapes.iter().any(|shape| matches!(
+        &shape.shape, egui::Shape::Text(text) if text.galley.job.text.starts_with("Warning: lines over ")
+    ));
+    assert!(!warning(&frame(&ctx, &mut app, vec![], false)));
+    writer.write_all(b"tail").unwrap();
+    assert!(crate::app::read_tail(&mut app.tabs[0], &path));
+    assert!(warning(&frame(&ctx, &mut app, vec![], false)));
+    assert!(app.tabs[0].text.ends_with("tail"));
+    drop(writer);
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -1118,6 +1186,58 @@ fn wrapped_virtual_preview_follows_tail_after_append() {
     drop(writer);
     std::fs::remove_file(path).unwrap();
     assert!(found, "new tail line should be visible");
+}
+
+#[test]
+#[ignore = "manual release-mode synthetic long-line profile"]
+fn profile_virtual_preview_long_lines() {
+    for line_bytes in [10_000, 100_000] {
+        let text = (0..100).map(|i| {
+            format!("row {i:05} {}\n", "word ".repeat((line_bytes - 10) / 5))
+        }).collect::<String>();
+        for wrap in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
+            let mut app = test_app();
+            app.virtual_preview = true;
+            app.tabs[0].word_wrap = wrap;
+            app.tabs[0].text = text.clone().into();
+            let start = Instant::now();
+            let output = frame(&ctx, &mut app, vec![], false);
+            let initial = start.elapsed();
+            let shown = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(row) if row.galley.job.text.starts_with("row 00000 ") => Some(&row.galley.job.text),
+                _ => None,
+            }).expect("first line is visible");
+            let limit = crate::document::MAX_PREVIEW_LINE_BYTES;
+            assert_eq!(shown.ends_with('…'), line_bytes > limit);
+            assert_eq!(shown.len(), line_bytes.min(limit) + if line_bytes > limit { '…'.len_utf8() } else { 0 });
+            let start = Instant::now();
+            frame(&ctx, &mut app, vec![], false);
+            let redraw = start.elapsed();
+            app.tabs[0].scroll_to_goto = Some(50);
+            let start = Instant::now();
+            let output = frame(&ctx, &mut app, vec![], false);
+            let jump = start.elapsed();
+            assert!(output.shapes.iter().any(|shape| matches!(
+                &shape.shape, egui::Shape::Text(row) if row.galley.job.text.starts_with("row 00050 ")
+            )), "target line must be rendered");
+            let start = Instant::now();
+            frame(&ctx, &mut app, vec![
+                egui::Event::PointerMoved(egui::pos2(200.0, 200.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -180.0),
+                    phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel,
+                    modifiers: Modifiers::NONE,
+                },
+            ], false);
+            let wheel = start.elapsed();
+            let start = Instant::now();
+            frame(&ctx, &mut app, vec![], false);
+            let scrolled = start.elapsed();
+            eprintln!("limit={limit} line={line_bytes} wrap={wrap}: initial={initial:?}, redraw={redraw:?}, jump={jump:?}, wheel={wheel:?}, scrolled={scrolled:?}");
+        }
+    }
 }
 
 #[test]
@@ -1561,7 +1681,7 @@ fn preview_wrapped_find_double_clicks_continuation_and_truncates_long_results() 
         _ => None,
     }).unwrap();
     assert!(row.galley.job.text.ends_with('…'));
-    assert!(row.galley.job.text.len() <= 8 + 2048 + '…'.len_utf8());
+    assert!(row.galley.job.text.len() <= 8 + crate::document::MAX_PREVIEW_LINE_BYTES + '…'.len_utf8());
     let pos = row.pos + row.galley.rows[1].rect().center().to_vec2();
     let button = |pressed| egui::Event::PointerButton {
         pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,

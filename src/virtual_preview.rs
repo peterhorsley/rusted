@@ -1,11 +1,19 @@
 use crate::app::App;
+use crate::document::MAX_PREVIEW_LINE_BYTES;
 use crate::preview_selection::{self, DisplayedLine};
 use eframe::egui::{self, Color32, FontId, Key, Modifiers};
 
 impl App {
     pub(crate) fn virtual_preview_ui(&mut self, ui: &mut egui::Ui) {
         ui.label("Virtual preview: read-only, no search highlighting or hidden markers.");
-        ui.label("Long lines and wrapped Find results truncate at 2048 bytes.");
+        if self.tabs[self.active].text.has_truncated_preview_lines() {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!("Warning: lines over {} KiB are truncated in the preview and wrapped Find results; the full text is retained.", MAX_PREVIEW_LINE_BYTES / 1024),
+            );
+        } else {
+            ui.label(format!("Preview limit: {} KiB per line.", MAX_PREVIEW_LINE_BYTES / 1024));
+        }
         if self.tabs[self.active].word_wrap {
             self.wrapped_preview_ui(ui);
             return;

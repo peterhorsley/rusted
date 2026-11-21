@@ -3,7 +3,7 @@ use std::ops::{Deref, DerefMut, Range};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const LINES_PER_CHECKPOINT: usize = 256;
-pub(crate) const MAX_PREVIEW_LINE_BYTES: usize = 2048;
+pub(crate) const MAX_PREVIEW_LINE_BYTES: usize = 10 * 1024;
 static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
 
 fn next_revision() -> u64 {
@@ -15,10 +15,16 @@ struct Checkpoint {
     chars: usize,
 }
 
+struct LongLine {
+    line: usize,
+    end: usize,
+    chars: usize,
+}
+
 struct LineIndex {
     checkpoints: Vec<Checkpoint>,
     lines: usize,
-    long_lines: Vec<(usize, usize)>,
+    long_lines: Vec<LongLine>,
 }
 
 fn char_count(text: &str) -> usize {
@@ -33,13 +39,19 @@ impl LineIndex {
         for segment in text.split_inclusive('\n') {
             let content_len = segment.len() - usize::from(segment.ends_with('\n'));
             if content_len > MAX_PREVIEW_LINE_BYTES {
-                long_lines.push((lines - 1, byte + content_len));
+                long_lines.push(LongLine {
+                    line: lines - 1,
+                    end: byte + content_len,
+                    chars: char_count(segment),
+                });
             }
             if !segment.ends_with('\n') {
                 break;
             }
             byte += segment.len();
-            chars += char_count(segment);
+            chars += long_lines.last()
+                .filter(|long| long.line == lines - 1)
+                .map_or_else(|| char_count(segment), |long| long.chars);
             if lines % LINES_PER_CHECKPOINT == 0 {
                 checkpoints.push(Checkpoint { byte, chars });
             }
@@ -53,9 +65,23 @@ impl LineIndex {
             return None;
         }
         let checkpoint = &self.checkpoints[line / LINES_PER_CHECKPOINT];
-        let offset: usize = text[checkpoint.byte..].split_inclusive('\n')
-            .take(line % LINES_PER_CHECKPOINT).map(char_count).sum();
-        Some(checkpoint.chars + offset)
+        let mut byte = checkpoint.byte;
+        let mut chars = checkpoint.chars;
+        for current in (line / LINES_PER_CHECKPOINT * LINES_PER_CHECKPOINT)..line {
+            match self.long_lines.binary_search_by_key(&current, |long| long.line) {
+                Ok(index) => {
+                    let long = &self.long_lines[index];
+                    byte = long.end + 1;
+                    chars += long.chars;
+                }
+                Err(_) => {
+                    let end = byte + text[byte..].find('\n').expect("indexed line has a newline") + 1;
+                    chars += char_count(&text[byte..end]);
+                    byte = end;
+                }
+            }
+        }
+        Some(chars)
     }
 
     fn line_start_byte(&self, text: &str, line: usize) -> Option<usize> {
@@ -65,8 +91,8 @@ impl LineIndex {
         let checkpoint = &self.checkpoints[line / LINES_PER_CHECKPOINT];
         let mut byte = checkpoint.byte;
         for current in (line / LINES_PER_CHECKPOINT * LINES_PER_CHECKPOINT)..line {
-            byte = match self.long_lines.binary_search_by_key(&current, |&(line, _)| line) {
-                Ok(index) => self.long_lines[index].1 + 1,
+            byte = match self.long_lines.binary_search_by_key(&current, |long| long.line) {
+                Ok(index) => self.long_lines[index].end + 1,
                 Err(_) => byte + text[byte..].find('\n').expect("indexed line has a newline") + 1,
             };
         }
@@ -104,6 +130,10 @@ impl DocumentText {
         self.index().lines
     }
 
+    pub(crate) fn has_truncated_preview_lines(&mut self) -> bool {
+        !self.index().long_lines.is_empty()
+    }
+
     pub(crate) fn line_start_char(&mut self, line: usize) -> Option<usize> {
         let (text, index) = (&self.text, &mut self.index);
         index.get_or_insert_with(|| LineIndex::new(text)).line_start_char(text, line)
@@ -113,8 +143,8 @@ impl DocumentText {
         let (text, index) = (&self.text, &mut self.index);
         let index = index.get_or_insert_with(|| LineIndex::new(text));
         let start = index.line_start_byte(text, line)?;
-        let end = match index.long_lines.binary_search_by_key(&line, |&(line, _)| line) {
-            Ok(i) => index.long_lines[i].1,
+        let end = match index.long_lines.binary_search_by_key(&line, |long| long.line) {
+            Ok(i) => index.long_lines[i].end,
             Err(_) => start + text[start..].find('\n').unwrap_or(text.len() - start),
         };
         Some(start..end)
@@ -142,9 +172,9 @@ impl<'a> Iterator for PreviewLines<'a> {
         if self.line >= self.index.lines {
             return None;
         }
-        let long = self.index.long_lines.binary_search_by_key(&self.line, |&(line, _)| line);
+        let long = self.index.long_lines.binary_search_by_key(&self.line, |long| long.line);
         let end = match long {
-            Ok(index) => self.index.long_lines[index].1,
+            Ok(index) => self.index.long_lines[index].end,
             Err(_) => self.byte + self.text[self.byte..].find('\n').unwrap_or(self.text.len() - self.byte),
         };
         let truncated = long.is_ok();

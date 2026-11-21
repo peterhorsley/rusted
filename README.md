@@ -18,13 +18,14 @@ the whole document, and Ctrl+C or Edit > Copy copies it. Rectangular selection
 uses visual rows when wrapped and can take time to copy across many lines.
 Find results can be searched and opened, and tailing still reads the original
 file. The preview does not show search highlights or hidden characters. It
-shows only the first 2048 bytes of a long line, with an ellipsis; mouse and
+shows only the first 10 KiB (10,240 bytes) of a long line, with an ellipsis
+and a warning when the document contains truncated lines; mouse and
 rectangular selection cannot target the hidden remainder, although Ctrl+A
 copies it. The preview is read-only. The existing editor remains
 available via Program > Disable virtual preview. In the preview, Find results
 also wrap when Word wrap is enabled. Wrapped Find-result heights are estimated
 until viewed, so scrollbar positions can shift. Wrapped results show at most
-the first 2048 bytes of each matching line, with an ellipsis.
+the first 10 KiB of each matching line, with an ellipsis.
 
 The sparse document line index is rebuilt after text changes, including tail
 appends. Wrapped Find results in the normal editor can still require whole-result layout. Responsive
@@ -40,6 +41,8 @@ Use `cargo test --release --locked profile_preview_wrapped_find -- --ignored --n
 to measure the wrapped Find results.
 Use `cargo test --release --locked profile_preview_rectangular_copy -- --ignored --nocapture`
 to measure a rectangular copy across 10,000 synthetic lines.
+Use `cargo test --release --locked profile_virtual_preview_long_lines -- --ignored --nocapture`
+to measure the preview with 10,000- and 100,000-byte synthetic lines.
 The normal-editor benchmark checks that wheel input changes the visible gutter lines and
 reports both the input frame and the subsequent scrolled frame. It measures
 headless egui frames, not GPU rendering or end-to-end UI latency.
