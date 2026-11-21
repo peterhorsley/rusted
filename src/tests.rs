@@ -476,18 +476,19 @@ fn virtual_preview_layouts_only_viewport_and_navigates() {
 
 #[test]
 fn virtual_preview_linear_mouse_selection_copies_across_unicode_lines() {
-    for wrap in [false, true] {
+    for (wrap, hidden) in [(false, false), (true, false), (false, true), (true, true)] {
         let ctx = egui::Context::default();
         let mut app = test_app();
         app.virtual_preview = true;
         app.tabs[0].word_wrap = wrap;
-        app.tabs[0].text = "aé😀z\nsecond\nthird".into();
+        app.tabs[0].hidden_chars = hidden;
+        app.tabs[0].text = "aé 😀z\nsecond\nthird".into();
         let output = frame(&ctx, &mut app, vec![], false);
         let find = |text: &str| output.shapes.iter().find_map(|shape| match &shape.shape {
             egui::Shape::Text(row) if row.galley.job.text == text => Some(row),
             _ => None,
         }).unwrap();
-        let first = find("aé😀z");
+        let first = find("aé 😀z");
         let last = find("third");
         let start = first.pos + egui::vec2(first.galley.rows[0].glyphs[1].pos.x, first.galley.rows[0].rect().center().y);
         let end = last.pos + egui::vec2(last.galley.rows[0].glyphs[2].pos.x, last.galley.rows[0].rect().center().y);
@@ -500,10 +501,93 @@ fn virtual_preview_linear_mouse_selection_copies_across_unicode_lines() {
             &shape.shape, egui::Shape::Rect(rect) if rect.fill == ctx.style_of(ctx.theme()).visuals.selection.bg_fill
         )), "selection was not painted, wrap={wrap}");
         frame(&ctx, &mut app, vec![button(end, false)], false);
+        app.tabs[0].hidden_chars = !hidden;
         let copied = frame(&ctx, &mut app, vec![egui::Event::Copy], false);
         assert!(copied.platform_output.commands.iter().any(|command| matches!(
-            command, egui::OutputCommand::CopyText(text) if text == "é😀z\nsecond\nth"
+            command, egui::OutputCommand::CopyText(text) if text == "é 😀z\nsecond\nth"
         )), "wrap={wrap}: {:?}", copied.platform_output.commands);
+    }
+}
+
+#[test]
+fn virtual_preview_hidden_markers_preserve_text_and_show_real_endings() {
+    for wrap in [false, true] {
+        for (scale, font_size) in [(1.0, 14.0), (1.25, 32.0), (2.0, 60.0)] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(scale);
+            let mut app = test_app();
+            app.font_size = font_size;
+            app.virtual_preview = true;
+            app.tabs[0].word_wrap = wrap;
+            app.tabs[0].text = "a é\tz\n\nfinal".into();
+            app.tabs[0].filter_text = "é".into();
+            app.apply_search();
+            let markers = |output: &egui::FullOutput| {
+                let dots = output.shapes.iter().filter(|shape| matches!(
+                    &shape.shape, egui::Shape::Circle(circle) if circle.fill == Color32::from_gray(140)
+                )).count();
+                let tabs = output.shapes.iter().filter(|shape| matches!(
+                    &shape.shape, egui::Shape::LineSegment { stroke, .. } if stroke.color == Color32::from_gray(140)
+                )).count();
+                let endings = output.shapes.iter().filter(|shape| matches!(
+                    &shape.shape, egui::Shape::Text(text) if text.galley.job.text == "¶"
+                )).count();
+                (dots, tabs, endings)
+            };
+            let normal = frame(&ctx, &mut app, vec![], false);
+            assert_eq!(markers(&normal), (0, 0, 0));
+            app.tabs[0].hidden_chars = true;
+            let hidden = frame(&ctx, &mut app, vec![], false);
+            assert_eq!(markers(&hidden), (1, 6, 2), "wrap={wrap}, scale={scale}");
+            let line = hidden.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == "a é\tz" => Some(text),
+                _ => None,
+            }).unwrap();
+            assert!(line.galley.job.sections.iter().any(|section| {
+                section.format.color == Color32::WHITE
+                    && &line.galley.job.text[usize::from(section.byte_range.start)..usize::from(section.byte_range.end)] == "é"
+            }));
+            assert_eq!(app.tabs[0].text, "a é\tz\n\nfinal");
+            app.tabs[0].hidden_chars = false;
+            assert_eq!(markers(&frame(&ctx, &mut app, vec![], false)), (0, 0, 0));
+        }
+    }
+}
+
+#[test]
+fn virtual_preview_hidden_markers_respect_truncation_and_tail_append() {
+    use std::io::Write;
+    for wrap in [false, true] {
+        let limit = crate::document::MAX_PREVIEW_LINE_BYTES;
+        let path = std::env::temp_dir().join(format!(
+            "rusted-preview-hidden-tail-{}-{}.txt", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::write(&path, format!("{}\n{}é\nlast", "x".repeat(limit), "x".repeat(limit - 1))).unwrap();
+        let mut writer = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.virtual_preview = true;
+        app.tabs.clear();
+        app.open_startup_file(path.clone(), true);
+        app.tabs[0].word_wrap = wrap;
+        app.tabs[0].hidden_chars = true;
+        app.tabs[0].scroll_to_end = false;
+        let size = egui::vec2(200_000.0, 600.0);
+        let endings = |output: &egui::FullOutput| output.shapes.iter().filter(|shape| matches!(
+            &shape.shape, egui::Shape::Text(text) if text.galley.job.text == "¶"
+        )).count();
+        let output = wrapped_frame(&ctx, &mut app, size, vec![]);
+        assert_eq!(endings(&output), 1, "only the complete line has a visible ending, wrap={wrap}");
+        writer.write_all(b" more\n").unwrap();
+        app.update_filter(true);
+        let output = wrapped_frame(&ctx, &mut app, size, vec![]);
+        assert_eq!(endings(&output), 2, "tail adds an ending, wrap={wrap}");
+        assert!(output.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Text(text) if text.galley.job.text == "last more"
+        )));
+        drop(writer);
+        std::fs::remove_file(path).unwrap();
     }
 }
 
@@ -587,6 +671,7 @@ fn virtual_preview_search_background_stays_behind_text_selection() {
         let mut app = test_app();
         app.virtual_preview = true;
         app.tabs[0].word_wrap = wrap;
+        app.tabs[0].hidden_chars = true;
         app.tabs[0].text = "abc needle def".into();
         app.tabs[0].filter_text = "needle".into();
         app.apply_search();
@@ -612,6 +697,10 @@ fn virtual_preview_search_background_stays_behind_text_selection() {
             &shape.shape, egui::Shape::Text(text) if text.galley.job.text == "abc needle def"
         )).unwrap();
         assert!(background < selection && selection < text, "wrap={wrap}");
+        let marker = output.shapes.iter().position(|shape| matches!(
+            &shape.shape, egui::Shape::Circle(circle) if circle.fill == Color32::from_gray(140)
+        )).unwrap();
+        assert!(text < marker, "markers must remain visible over search and selection");
     }
 }
 
@@ -859,12 +948,16 @@ fn virtual_preview_rectangular_selection_copies_offscreen_rows() {
 #[test]
 fn virtual_preview_rectangular_selection_copies_columns_after_tabs() {
     for scale in [1.0, 1.25] {
-        for (wrap, search) in [(false, false), (false, true), (true, false), (true, true)] {
+        for (wrap, search, hidden) in [
+            (false, false, false), (false, true, false), (true, false, false), (true, true, false),
+            (false, true, true), (true, true, true),
+        ] {
             let ctx = egui::Context::default();
             ctx.set_pixels_per_point(scale);
             let mut app = test_app();
             app.virtual_preview = true;
             app.tabs[0].word_wrap = wrap;
+            app.tabs[0].hidden_chars = hidden;
             app.tabs[0].text = "prefix\tABCDEFG\nprefix\tABCDEFG".into();
             if search {
                 app.tabs[0].filter_text = "CDE".into();
@@ -888,6 +981,7 @@ fn virtual_preview_rectangular_selection_copies_columns_after_tabs() {
             frame(&ctx, &mut app, vec![egui::Event::PointerMoved(start), button(start, true)], true);
             frame(&ctx, &mut app, vec![egui::Event::PointerMoved(end)], true);
             frame(&ctx, &mut app, vec![button(end, false)], true);
+            app.tabs[0].hidden_chars = !hidden;
             let output = frame(&ctx, &mut app, vec![egui::Event::Copy], false);
             assert!(output.platform_output.commands.iter().any(|command| matches!(
                 command, egui::OutputCommand::CopyText(text) if text == "BCD\nBCD"
@@ -1055,11 +1149,12 @@ fn virtual_preview_scrollbar_drag_changes_visible_content() {
 #[test]
 fn virtual_preview_scrollbar_drag_preserves_selection() {
     for wrap in [false, true] {
-        for rectangular in [false, true] {
+        for (rectangular, hidden) in [(false, false), (true, false), (false, true), (true, true)] {
             let ctx = egui::Context::default();
             let mut app = test_app();
             app.virtual_preview = true;
             app.tabs[0].word_wrap = wrap;
+            app.tabs[0].hidden_chars = hidden;
             app.tabs[0].text = (0..10000).map(|i| format!("row {i:05} sample\n")).collect::<String>().into();
             let output = frame(&ctx, &mut app, vec![], false);
             let line = output.shapes.iter().find_map(|shape| match &shape.shape {
@@ -1100,6 +1195,7 @@ fn virtual_preview_horizontal_scrollbar_preserves_selection() {
     let ctx = egui::Context::default();
     let mut app = test_app();
     app.virtual_preview = true;
+    app.tabs[0].hidden_chars = true;
     let text = format!("row {}\n", "wide text ".repeat(120));
     app.tabs[0].text = text.clone().into();
     let output = frame(&ctx, &mut app, vec![], false);
@@ -1129,6 +1225,11 @@ fn virtual_preview_horizontal_scrollbar_preserves_selection() {
         _ => None,
     }).unwrap();
     assert!(line.pos.x < x_before, "horizontal scrollbar did not move");
+    let dots = output.shapes.iter().filter(|shape| matches!(
+        &shape.shape, egui::Shape::Circle(circle) if circle.fill == Color32::from_gray(140)
+            && shape.clip_rect.intersects(egui::Rect::from_center_size(circle.center, egui::vec2(circle.radius * 2.0, circle.radius * 2.0)))
+    )).count();
+    assert!(dots > 0 && dots < 100, "only visible spaces should be painted: {dots}");
     assert!(output.platform_output.commands.iter().any(|command| matches!(
         command, egui::OutputCommand::CopyText(text) if text == "row"
     )), "selection changed after horizontal scrollbar drag");
@@ -1225,6 +1326,159 @@ fn wrapped_virtual_preview_wraps_and_scrolls_without_overlapping_lines() {
     wrapped_frame(&ctx, &mut app, size, vec![key_event(Key::End, Modifiers::COMMAND)]);
     let output = wrapped_frame(&ctx, &mut app, size, vec![]);
     assert!(virtual_rows(&output).iter().any(|text| text.starts_with("row 00999")), "{:?}", virtual_rows(&output));
+}
+
+#[test]
+fn wrapped_virtual_preview_hidden_ending_wraps_and_rectangle_copies_visual_rows() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.virtual_preview = true;
+    app.tabs[0].word_wrap = true;
+    app.tabs[0].hidden_chars = true;
+    let size = egui::vec2(400.0, 600.0);
+    app.tabs[0].text = format!("{}\nXYZ", "X".repeat(40)).into();
+    let output = wrapped_frame(&ctx, &mut app, size, vec![]);
+    let line = output.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.job.text.starts_with("XXXX") => Some(text),
+        _ => None,
+    }).unwrap();
+    let width = line.galley.job.wrap.max_width;
+    let cell = line.galley.rows[0].glyphs[0].advance_width;
+    let approx = (width / cell).floor() as usize;
+    let mut found = None;
+    for len in approx.saturating_sub(3)..=approx + 3 {
+        app.tabs[0].text = format!("{}\nXYZ", "X".repeat(len)).into();
+        let output = wrapped_frame(&ctx, &mut app, size, vec![]);
+        let first = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == "X".repeat(len) => Some(text),
+            _ => None,
+        }).unwrap();
+        let marker = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == "¶" => Some((text, shape.clip_rect)),
+            _ => None,
+        }).unwrap();
+        if marker.0.pos.y >= first.pos.y + first.galley.size().y - 0.1 {
+            let second = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == "XYZ" => Some(text),
+                _ => None,
+            }).unwrap();
+            assert!(marker.1.contains(marker.0.pos));
+            assert!(second.pos.y >= marker.0.pos.y + first.galley.rows[0].rect().height() - 0.1);
+            assert_eq!(first.galley.rows.len(), 1);
+            let start = first.pos + egui::vec2(0.0, first.galley.rows[0].rect().center().y);
+            let end = second.pos + egui::vec2(second.galley.rows[0].glyphs[2].pos.x, second.galley.rows[0].rect().center().y);
+            found = Some((start, end));
+            break;
+        }
+    }
+    let (start, end) = found.expect("a full visual row should wrap its paragraph marker");
+    let alt = Modifiers { alt: true, ..Modifiers::NONE };
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Primary, pressed, modifiers: alt,
+    };
+    wrapped_frame(&ctx, &mut app, size, vec![egui::Event::ModifiersChanged(alt), egui::Event::PointerMoved(start), button(start, true)]);
+    wrapped_frame(&ctx, &mut app, size, vec![egui::Event::ModifiersChanged(alt), egui::Event::PointerMoved(end)]);
+    wrapped_frame(&ctx, &mut app, size, vec![egui::Event::ModifiersChanged(alt), button(end, false)]);
+    let output = wrapped_frame(&ctx, &mut app, size, vec![egui::Event::ModifiersChanged(Modifiers::NONE), egui::Event::Copy]);
+    assert!(output.platform_output.commands.iter().any(|command| matches!(
+        command, egui::OutputCommand::CopyText(text) if text == "XX\n\nXY"
+    )), "{:?}", output.platform_output.commands);
+}
+
+#[test]
+fn wrapped_virtual_preview_hidden_toggle_preserves_position_inside_long_line() {
+    let ctx = egui::Context::default();
+    ctx.all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
+    let mut app = test_app();
+    app.virtual_preview = true;
+    app.tabs[0].word_wrap = true;
+    let text = format!("{}end", "long word ".repeat(600));
+    app.tabs[0].text = format!("{text}\nnext").into();
+    let size = egui::vec2(400.0, 600.0);
+    wrapped_frame(&ctx, &mut app, size, vec![]);
+    wrapped_frame(&ctx, &mut app, size, vec![
+        egui::Event::PointerMoved(egui::pos2(200.0, 200.0)),
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -600.0),
+            phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel,
+            modifiers: Modifiers::NONE,
+        },
+    ]);
+    let output = wrapped_frame(&ctx, &mut app, size, vec![]);
+    let position = |output: &egui::FullOutput| output.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(row) if row.galley.job.text == text => Some((row.pos.y, row.galley.rows[0].rect().height())),
+        _ => None,
+    }).unwrap();
+    let (before, row_height) = position(&output);
+    assert!(before < -50.0, "test must scroll inside the line: {before}");
+    app.tabs[0].hidden_chars = true;
+    let (after, _) = position(&wrapped_frame(&ctx, &mut app, size, vec![]));
+    assert!((before - after).abs() <= row_height + 1.0, "before={before}, after={after}");
+    app.tabs[0].hidden_chars = false;
+    let (after_off, _) = position(&wrapped_frame(&ctx, &mut app, size, vec![]));
+    assert!((after - after_off).abs() <= row_height + 1.0, "after={after}, off={after_off}");
+}
+
+#[test]
+fn wrapped_virtual_preview_marks_only_real_line_endings() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.virtual_preview = true;
+    app.tabs[0].word_wrap = true;
+    app.tabs[0].hidden_chars = true;
+    let text = "word ".repeat(35);
+    app.tabs[0].text = format!("{text}\nlast").into();
+    let output = wrapped_frame(&ctx, &mut app, egui::vec2(400.0, 600.0), vec![]);
+    let line = output.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(row) if row.galley.job.text == text => Some(row),
+        _ => None,
+    }).unwrap();
+    assert!(line.galley.rows.len() > 2);
+    let markers = output.shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Text(row) if row.galley.job.text == "¶" => Some(row),
+        _ => None,
+    }).collect::<Vec<_>>();
+    assert_eq!(markers.len(), 1);
+    assert!(markers[0].pos.y >= line.pos.y + line.galley.rows.last().unwrap().rect().top() - 0.1);
+}
+
+#[test]
+#[ignore = "manual release-mode hidden-character scrolling profile"]
+fn profile_virtual_preview_hidden_markers() {
+    let path = std::env::var_os("RUSTED_PROFILE_FILE")
+        .map(PathBuf::from).unwrap_or_else(|| PathBuf::from("test-large-file.txt"));
+    let mut app = test_app();
+    app.open_path(path);
+    assert!(app.message.is_none(), "{:?}", app.message);
+    app.virtual_preview = true;
+    app.tabs[app.active].filter_text = "response".into();
+    app.apply_search();
+    for wrap in [false, true] {
+        for hidden in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
+            app.tabs[app.active].word_wrap = wrap;
+            app.tabs[app.active].hidden_chars = hidden;
+            app.tabs[app.active].scroll_to_goto = Some(app.tabs[app.active].text.line_count() / 2);
+            frame(&ctx, &mut app, vec![], false);
+            frame(&ctx, &mut app, vec![], false);
+            let mut timings = Vec::new();
+            for _ in 0..20 {
+                let start = Instant::now();
+                frame(&ctx, &mut app, vec![
+                    egui::Event::PointerMoved(egui::pos2(200.0, 200.0)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -180.0),
+                        phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel,
+                        modifiers: Modifiers::NONE,
+                    },
+                ], false);
+                timings.push(start.elapsed());
+            }
+            timings.sort();
+            eprintln!("wrap={wrap} hidden={hidden}: median={:?}, max={:?}", timings[10], timings[19]);
+        }
+    }
 }
 
 #[test]

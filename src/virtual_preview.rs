@@ -4,9 +4,53 @@ use crate::preview_selection::{self, DisplayedLine};
 use crate::search::PreviewHighlights;
 use eframe::egui::{self, Color32, FontId, Key, Modifiers};
 
+pub(crate) fn newline_wraps(galley: &egui::Galley, width: f32, marker_width: f32) -> bool {
+    galley.rows.last().is_some_and(|row| row.rect().right() + marker_width > width)
+}
+
+pub(crate) fn paint_hidden_markers(ui: &egui::Ui, lines: &[DisplayedLine], clip: egui::Rect, font: &FontId) {
+    // Keep the galley's original UTF-8 text for selection and copying.
+    let painter = ui.painter().with_clip_rect(clip);
+    let marker_width = ui.fonts_mut(|fonts| fonts.glyph_width(font, '¶'));
+    for line in lines {
+        let first = line.galley.rows.partition_point(|row| line.pos.y + row.rect().bottom() < clip.top());
+        for row in &line.galley.rows[first..] {
+            let rect = row.rect().translate(line.pos.to_vec2());
+            if rect.top() > clip.bottom() { break; }
+            for glyph in &row.glyphs {
+                if glyph.chr != ' ' && glyph.chr != '\t' { continue; }
+                let x = line.pos.x + row.pos.x + glyph.pos.x;
+                if x + glyph.advance_width < clip.left() || x > clip.right() { continue; }
+                if glyph.chr == ' ' {
+                    painter.circle_filled(
+                        egui::pos2(x + glyph.advance_width / 2.0, rect.center().y),
+                        (font.size * 0.06).max(0.7),
+                        Color32::from_gray(140),
+                    );
+                } else {
+                    crate::editor::paint_tab_marker(&painter, x, rect.center().y, glyph.advance_width);
+                }
+            }
+        }
+        if line.terminated {
+            let last = line.galley.rows.last().expect("galley has a row");
+            let pos = if line.newline_wraps {
+                egui::pos2(line.pos.x, line.pos.y + line.galley.size().y)
+            } else {
+                egui::pos2(line.pos.x + last.rect().right(), line.pos.y + last.rect().top())
+            };
+            if pos.y <= clip.bottom() && pos.y + last.rect().height() >= clip.top()
+                && pos.x <= clip.right() && pos.x + marker_width >= clip.left()
+            {
+                painter.text(pos, egui::Align2::LEFT_TOP, "¶", font.clone(), Color32::from_gray(90));
+            }
+        }
+    }
+}
+
 impl App {
     pub(crate) fn virtual_preview_ui(&mut self, ui: &mut egui::Ui) {
-        ui.label("Virtual preview: read-only, no hidden markers.");
+        ui.label("Virtual preview: read-only.");
         if self.tabs[self.active].text.has_truncated_preview_lines() {
             ui.colored_label(
                 ui.visuals().warn_fg_color,
@@ -25,6 +69,7 @@ impl App {
         let font = FontId::monospace(self.font_size);
         let row_height = ui.fonts_mut(|fonts| fonts.row_height(&font));
         let char_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font, '0'));
+        let marker_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font, '¶'));
         let gutter_width = char_width * (total.to_string().len().max(3) as f32 + 2.0);
         let area_height = ui.available_height();
         let focus_id = egui::Id::unique(("virtual_preview", tab.id));
@@ -77,6 +122,7 @@ impl App {
         let focus = std::mem::take(&mut self.focus_editor);
         let width_id = egui::Id::unique(("virtual_width", tab.id));
         let color = if self.light_theme { Color32::from_gray(50) } else { Color32::from_gray(212) };
+        let hidden = tab.hidden_chars;
         let highlights = PreviewHighlights::new(
             &tab.search_highlights, tab.text.revision(), tab.highlight, tab.highlight_color, self.light_theme,
         );
@@ -90,8 +136,9 @@ impl App {
             if let Some(lines) = tab.text.preview_lines_from(first) {
                 for (line, (text, truncated)) in lines.take(end.saturating_sub(first)).enumerate() {
                     let galley = highlights.layout(ui, first + line, text, truncated, &font, f32::INFINITY);
-                    max_width = max_width.max(galley.size().x);
-                    rows.push((first + line, galley, text.len()));
+                    let terminated = !truncated && first + line + 1 < total;
+                    max_width = max_width.max(galley.size().x + if hidden && terminated { marker_width } else { 0.0 });
+                    rows.push((first + line, galley, text.len(), terminated));
                 }
             }
             ui.ctx().data_mut(|data| data.insert_temp(width_id, max_width));
@@ -104,12 +151,12 @@ impl App {
             let text_clip = egui::Rect::from_min_max(
                 egui::pos2((clip.left() + gutter_width).min(clip.right()), clip.top()), clip.max,
             );
-            let rows = rows.into_iter().map(|(line, galley, text_len)| DisplayedLine {
+            let rows = rows.into_iter().map(|(line, galley, text_len, terminated)| DisplayedLine {
                 line, pos: egui::pos2(origin.x + gutter_width, origin.y + line as f32 * row_height),
-                galley, text_len,
+                galley, text_len, terminated, newline_wraps: false,
             }).collect::<Vec<_>>();
             highlights.paint_background(ui, &rows, text_clip);
-            if let Some(line) = preview_selection::show(ui, &mut tab.text, &mut tab.preview.selection, &rows, text_clip, &font, f32::INFINITY, focus_id, focus, &highlights) {
+            if let Some(line) = preview_selection::show(ui, &mut tab.text, &mut tab.preview.selection, &rows, text_clip, &font, f32::INFINITY, focus_id, focus, hidden, &highlights) {
                 tab.scroll_to_goto = Some(line);
                 ui.ctx().request_repaint();
             }
@@ -117,6 +164,9 @@ impl App {
             let text_painter = painter.with_clip_rect(text_clip);
             for row in &rows {
                 text_painter.galley(row.pos, row.galley.clone(), color);
+            }
+            if hidden {
+                paint_hidden_markers(ui, &rows, text_clip, &font);
             }
             let gutter = egui::Rect::from_min_max(
                 clip.min, egui::pos2((clip.left() + gutter_width).min(clip.right()), clip.bottom()),

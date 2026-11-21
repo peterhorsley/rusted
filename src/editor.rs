@@ -4,6 +4,21 @@ use crate::toolbar::*;
 use eframe::egui::{self, Color32, FontId, Key, Modifiers, TextEdit};
 use std::sync::{Arc, Weak};
 
+pub(crate) fn paint_tab_marker(painter: &egui::Painter, x: f32, y: f32, advance_width: f32) {
+    let stroke = egui::Stroke::new(1.0, Color32::from_gray(140));
+    let cell = advance_width / 4.0;
+    for i in 0..3 {
+        let left = x + (i as f32 + 0.2) * cell;
+        painter.line_segment([egui::pos2(left, y), egui::pos2(left + 0.6 * cell, y)], stroke);
+    }
+    let left = x + 3.15 * cell;
+    let right = x + 3.8 * cell;
+    let tip = egui::pos2(right, y);
+    painter.line_segment([egui::pos2(left, y), tip], stroke);
+    painter.line_segment([egui::pos2(right - 0.3 * cell, y - 0.25 * cell), tip], stroke);
+    painter.line_segment([egui::pos2(right - 0.3 * cell, y + 0.25 * cell), tip], stroke);
+}
+
 struct RowInfo {
     line: usize,
     start: usize,
@@ -422,7 +437,6 @@ impl App {
                 }
                 if hidden {
                     let marker_painter = painter.with_clip_rect(out.text_clip_rect.intersect(clip));
-                    let stroke = egui::Stroke::new(1.0, Color32::from_gray(140));
                     for row in &galley.rows[visible.clone()] {
                         let y = out.galley_pos.y + row.rect().center().y;
                         if y < clip.top() || y > clip.bottom() {
@@ -433,26 +447,7 @@ impl App {
                                 continue;
                             }
                             let x = out.galley_pos.x - galley.rect.left() + row.pos.x + glyph.pos.x;
-                            let cell = glyph.advance_width / 4.0;
-                            for i in 0..3 {
-                                let left = x + (i as f32 + 0.2) * cell;
-                                marker_painter.line_segment(
-                                    [egui::pos2(left, y), egui::pos2(left + 0.6 * cell, y)],
-                                    stroke,
-                                );
-                            }
-                            let left = x + 3.15 * cell;
-                            let right = x + 3.8 * cell;
-                            let tip = egui::pos2(right, y);
-                            marker_painter.line_segment([egui::pos2(left, y), tip], stroke);
-                            marker_painter.line_segment(
-                                [egui::pos2(right - 0.3 * cell, y - 0.25 * cell), tip],
-                                stroke,
-                            );
-                            marker_painter.line_segment(
-                                [egui::pos2(right - 0.3 * cell, y + 0.25 * cell), tip],
-                                stroke,
-                            );
+                            paint_tab_marker(&marker_painter, x, y, glyph.advance_width);
                         }
                     }
                 }

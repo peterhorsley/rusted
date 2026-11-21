@@ -14,6 +14,7 @@ struct Point {
 struct RectPoint {
     point: Point,
     x: f32,
+    marker_row: bool,
 }
 
 enum Selection {
@@ -68,6 +69,8 @@ pub(crate) struct DisplayedLine {
     pub(crate) pos: egui::Pos2,
     pub(crate) galley: Arc<egui::Galley>,
     pub(crate) text_len: usize,
+    pub(crate) terminated: bool,
+    pub(crate) newline_wraps: bool,
 }
 
 fn byte_at(text: &str, char_index: usize) -> usize {
@@ -82,19 +85,25 @@ fn hit(lines: &[DisplayedLine], pos: egui::Pos2) -> Option<RectPoint> {
     let line = lines.iter().min_by(|a, b| {
         let distance = |line: &DisplayedLine| {
             let top = line.pos.y;
-            let bottom = top + line.galley.size().y;
+            let extra = if line.newline_wraps { line.galley.rows[0].rect().height() } else { 0.0 };
+            let bottom = top + line.galley.size().y + extra;
             if pos.y < top { top - pos.y } else if pos.y > bottom { pos.y - bottom } else { 0.0 }
         };
         distance(a).total_cmp(&distance(b))
     })?;
     let local = pos - line.pos;
-    let cursor = line.galley.cursor_from_pos(local);
     let text = &line.galley.job.text[..line.text_len];
+    let marker_row = line.newline_wraps && local.y >= line.galley.size().y;
+    let cursor = if marker_row {
+        egui::text::CCursor { index: text.chars().count().into(), prefer_next_row: false }
+    } else {
+        line.galley.cursor_from_pos(local)
+    };
     let byte = byte_at(text, usize::from(cursor.index));
     let row_index = line.galley.layout_from_cursor(cursor).row.min(line.galley.rows.len() - 1);
     let row = &line.galley.rows[row_index];
     let x = local.x.max(0.0);
-    let x = if x <= row.pos.x + row.size.x {
+    let x = if !marker_row && x <= row.pos.x + row.size.x {
         row.pos.x + row.x_offset(row.char_at(x - row.pos.x))
     } else {
         x
@@ -102,6 +111,7 @@ fn hit(lines: &[DisplayedLine], pos: egui::Pos2) -> Option<RectPoint> {
     Some(RectPoint {
         point: Point { line: line.line, byte, next_row: cursor.prefer_next_row },
         x,
+        marker_row,
     })
 }
 
@@ -114,13 +124,25 @@ fn layout_line(ui: &egui::Ui, doc: &mut DocumentText, line: usize, font: &FontId
     highlights.layout(ui, line, text, truncated, font, width)
 }
 
-fn endpoint_row(ui: &egui::Ui, doc: &mut DocumentText, point: Point, font: &FontId, width: f32, highlights: &PreviewHighlights<'_>) -> usize {
-    let galley = layout_line(ui, doc, point.line, font, width, highlights);
-    let range = doc.line_range(point.line).expect("selection line exists");
-    let end = point.byte.min(range.len());
+fn has_marker_row(ui: &egui::Ui, doc: &mut DocumentText, line: usize, galley: &egui::Galley, font: &FontId, width: f32, hidden: bool) -> bool {
+    if !hidden || !width.is_finite() || line + 1 >= doc.line_count() {
+        return false;
+    }
+    let (_, truncated) = doc.preview_lines_from(line).expect("selection line exists").next().expect("selection line exists");
+    let marker_width = ui.fonts_mut(|fonts| fonts.glyph_width(font, '¶'));
+    !truncated && crate::virtual_preview::newline_wraps(galley, width, marker_width)
+}
+
+fn endpoint_row(ui: &egui::Ui, doc: &mut DocumentText, point: RectPoint, font: &FontId, width: f32, hidden: bool, highlights: &PreviewHighlights<'_>) -> usize {
+    let galley = layout_line(ui, doc, point.point.line, font, width, highlights);
+    if point.marker_row && has_marker_row(ui, doc, point.point.line, &galley, font, width, hidden) {
+        return galley.rows.len();
+    }
+    let range = doc.line_range(point.point.line).expect("selection line exists");
+    let end = point.point.byte.min(range.len());
     let text = &doc[range.start..range.start + end];
     galley.layout_from_cursor(egui::text::CCursor {
-        index: text.chars().count().into(), prefer_next_row: point.next_row,
+        index: text.chars().count().into(), prefer_next_row: point.point.next_row,
     }).row.min(galley.rows.len() - 1)
 }
 
@@ -257,7 +279,7 @@ fn key_movement(
     }
 }
 
-fn copy_selection(ui: &egui::Ui, doc: &mut DocumentText, selection: &Selection, font: &FontId, width: f32, highlights: &PreviewHighlights<'_>) -> String {
+fn copy_selection(ui: &egui::Ui, doc: &mut DocumentText, selection: &Selection, font: &FontId, width: f32, hidden: bool, highlights: &PreviewHighlights<'_>) -> String {
     match selection {
         Selection::Linear { anchor, head } => {
             let (start, end) = if (anchor.line, anchor.byte) <= (head.line, head.byte) { (anchor, head) } else { (head, anchor) };
@@ -266,12 +288,14 @@ fn copy_selection(ui: &egui::Ui, doc: &mut DocumentText, selection: &Selection, 
             doc[first.start + start.byte.min(first.len())..last.start + end.byte.min(last.len())].to_owned()
         }
         Selection::Rectangular { anchor, head } => {
-            let a = (anchor.point.line, endpoint_row(ui, doc, anchor.point, font, width, highlights));
-            let b = (head.point.line, endpoint_row(ui, doc, head.point, font, width, highlights));
+            let a = (anchor.point.line, endpoint_row(ui, doc, *anchor, font, width, hidden, highlights));
+            let b = (head.point.line, endpoint_row(ui, doc, *head, font, width, hidden, highlights));
             let (first, last) = if a <= b { (a, b) } else { (b, a) };
             let (left, right) = (anchor.x.min(head.x), anchor.x.max(head.x));
             let mut output = String::new();
             let mut first_row = true;
+            let total = doc.line_count();
+            let marker_width = ui.fonts_mut(|fonts| fonts.glyph_width(font, '¶'));
             let lines = doc.preview_lines_from(first.0).expect("selection line exists");
             for (offset, (text, truncated)) in lines.take(last.0 - first.0 + 1).enumerate() {
                 let line = first.0 + offset;
@@ -290,6 +314,12 @@ fn copy_selection(ui: &egui::Ui, doc: &mut DocumentText, selection: &Selection, 
                     }
                     start_char += count;
                 }
+                let marker = hidden && !truncated && line + 1 < total && width.is_finite()
+                    && crate::virtual_preview::newline_wraps(&galley, width, marker_width);
+                if marker && (line, galley.rows.len()) >= first && (line, galley.rows.len()) <= last {
+                    if !first_row { output.push('\n'); }
+                    first_row = false;
+                }
             }
             output
         }
@@ -299,7 +329,7 @@ fn copy_selection(ui: &egui::Ui, doc: &mut DocumentText, selection: &Selection, 
 pub(crate) fn show(
     ui: &mut egui::Ui, doc: &mut DocumentText, state: &mut PreviewSelection,
     lines: &[DisplayedLine], clip: egui::Rect, font: &FontId, width: f32,
-    focus_id: egui::Id, focus: bool, highlights: &PreviewHighlights<'_>,
+    focus_id: egui::Id, focus: bool, hidden: bool, highlights: &PreviewHighlights<'_>,
 ) -> Option<usize> {
     state.sync_revision(doc.revision());
     let response = ui.interact(clip, focus_id, egui::Sense::click_and_drag());
@@ -366,13 +396,13 @@ pub(crate) fn show(
     });
     if (copy || std::mem::take(&mut state.copy_requested)) && state.has_selection() {
         let selection = state.selection.as_ref().expect("selection exists");
-        ui.ctx().copy_text(copy_selection(ui, doc, selection, font, width, highlights));
+        ui.ctx().copy_text(copy_selection(ui, doc, selection, font, width, hidden, highlights));
     }
 
     let rect_bounds = match &state.selection {
         Some(Selection::Rectangular { anchor, head }) => {
-            let a = (anchor.point.line, endpoint_row(ui, doc, anchor.point, font, width, highlights));
-            let b = (head.point.line, endpoint_row(ui, doc, head.point, font, width, highlights));
+            let a = (anchor.point.line, endpoint_row(ui, doc, *anchor, font, width, hidden, highlights));
+            let b = (head.point.line, endpoint_row(ui, doc, *head, font, width, hidden, highlights));
             Some((a.min(b), a.max(b), anchor.x.min(head.x), anchor.x.max(head.x)))
         }
         _ => None,
@@ -411,6 +441,17 @@ pub(crate) fn show(
             }
             row_start += count;
         }
+        if line.newline_wraps {
+            if let Some((first, last, left, right)) = rect_bounds {
+                if (line.line, line.galley.rows.len()) >= first && (line.line, line.galley.rows.len()) <= last {
+                    let y = line.pos.y + line.galley.size().y;
+                    painter.rect_filled(egui::Rect::from_min_max(
+                        egui::pos2(line.pos.x + left, y),
+                        egui::pos2(line.pos.x + right.max(left + 1.0), y + line.galley.rows[0].rect().height()),
+                    ), 0.0, fill);
+                }
+            }
+        }
         if focused {
             if let Some(Selection::Linear { head, .. }) = &state.selection {
                 if head.line == line.line && head.byte <= line.text_len {
@@ -434,15 +475,15 @@ mod tests {
         let text = (0..count).map(|i| format!("row {i:05} sample text\n")).collect::<String>();
         let mut doc: DocumentText = text.into();
         let selection = Selection::Rectangular {
-            anchor: RectPoint { point: Point { line: 0, byte: 0, next_row: true }, x: 0.0 },
-            head: RectPoint { point: Point { line: count - 1, byte: 3, next_row: true }, x: 24.0 },
+            anchor: RectPoint { point: Point { line: 0, byte: 0, next_row: true }, x: 0.0, marker_row: false },
+            head: RectPoint { point: Point { line: count - 1, byte: 3, next_row: true }, x: 24.0, marker_row: false },
         };
         let ctx = egui::Context::default();
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
             let start = std::time::Instant::now();
             let search = crate::search::SearchHighlights::default();
             let highlights = PreviewHighlights::new(&search, doc.revision(), None, crate::search::HighlightColor::default(), false);
-            let copied = copy_selection(ui, &mut doc, &selection, &FontId::monospace(14.0), f32::INFINITY, &highlights);
+            let copied = copy_selection(ui, &mut doc, &selection, &FontId::monospace(14.0), f32::INFINITY, false, &highlights);
             eprintln!("rectangular copy of {count} lines: {:?}", start.elapsed());
             assert_eq!(copied.lines().count(), count);
         });

@@ -243,6 +243,16 @@ impl<'a> PreviewHighlights<'a> {
                     0.0, color,
                 );
             }
+            if line.newline_wraps {
+                let y = line.pos.y + line.galley.size().y;
+                let height = line.galley.rows[0].rect().height();
+                if y <= clip.bottom() && y + height >= clip.top() {
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(egui::pos2(clip.left(), y), egui::pos2(clip.right(), y + height)),
+                        0.0, color,
+                    );
+                }
+            }
         }
     }
 }
