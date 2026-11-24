@@ -14,8 +14,12 @@ that geometry, retaining the current logical line.
 Use the wheel, scrollbar, arrow keys, Page Up/Down, Ctrl+Home/End or Go to line
 to navigate. Drag to select text, or Alt-drag for rectangular selection;
 Shift with arrow keys or Home/End extends a linear selection. Ctrl+A selects
-the whole document, and Ctrl+C or Edit > Copy copies it. Rectangular selection
-uses visual rows when wrapped and can take time to copy across many lines.
+the whole document, and Ctrl+C or Edit > Copy copies it. Ctrl+Left/Right moves
+by words, Ctrl+Up/Down moves to the document start/end, and Shift extends the
+selection with these shortcuts. Ctrl+Backspace/Delete deletes by word.
+Double-click selects a word and triple-click selects the logical line.
+Rectangular selection uses visual rows when wrapped and can take time to copy
+across many lines.
 Find results can be searched and opened, and tailing still reads the original
 file. Search matches and the selected Find-result line are highlighted in the
 visible preview. Show hidden characters displays spaces, tabs and real line
@@ -27,6 +31,8 @@ and a warning when the document contains truncated lines; mouse and
 rectangular selection cannot target the hidden remainder, although Ctrl+A
 copies it. Typing, deletion, paste, cut, selection replacement and undo/redo
 are supported, including rectangular selections; tailing remains read-only.
+Word navigation and multi-click selection are restricted to the visible portion
+of a truncated line.
 Tailing follows new content at the bottom; scrolling the editor stops tailing.
 Rectangular edits operate on visual rows, pad short rows with spaces when
 inserting, and leave column carets for continued editing. Single-line paste
@@ -50,8 +56,8 @@ normal editor clears its undo history for tabs changed in the virtual editor;
 the two editors have separate histories. Wrapped Find results in
 the normal editor can still require whole-result layout. Responsive editing,
 wrapping and tailing of 100 MB files are not yet established.
-Replace All scans the whole document and retains the old and new text for
-undo, so it can take time and use substantial memory on large files.
+Replace All and Format JSON scan the whole document and retain the old and new
+text for undo, so they can take time and use substantial memory on large files.
 
 To profile the optional local sample, run
 `cargo test --release --locked profile_large_file_editor -- --ignored --nocapture`.

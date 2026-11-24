@@ -549,7 +549,7 @@ impl App {
         };
         let mut toggle_tail = false;
         let mut toggle_filter = false;
-        let mut format_json = false;
+        let mut format_json = None;
         let tab = &mut self.tabs[self.active];
         let is_json = tab.path.as_ref().and_then(|path| path.extension())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
@@ -578,11 +578,14 @@ impl App {
             {
                 toggle_tail = true;
             }
-            if is_json && ui.add_enabled(
-                self.browser.is_none() && !tab.tail && !self.virtual_preview,
-                toolbar_button(&icons.format_json, "Format JSON", false),
-            ).on_hover_text("Format JSON with two-space indentation").clicked() {
-                format_json = true;
+            if is_json {
+                let response = ui.add_enabled(
+                    self.browser.is_none() && !tab.tail,
+                    toolbar_button(&icons.format_json, "Format JSON", false),
+                ).on_hover_text("Format JSON with two-space indentation");
+                if response.clicked() {
+                    format_json = Some(response.clicked_by(egui::PointerButton::Primary));
+                }
             }
         });
         if toggle_filter {
@@ -591,8 +594,11 @@ impl App {
         if toggle_tail {
             self.toggle_tail();
         }
-        if format_json {
+        if let Some(pointer_click) = format_json {
             self.format_current_json(ui.ctx());
+            if !pointer_click {
+                self.focus_editor = false;
+            }
         }
     }
 

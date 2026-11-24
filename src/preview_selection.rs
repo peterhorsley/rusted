@@ -32,6 +32,12 @@ struct ColumnCaret {
     padding: usize,
 }
 
+#[derive(Clone, Copy)]
+enum SelectionGranularity {
+    Word,
+    Line,
+}
+
 #[derive(Default)]
 pub(crate) struct PreviewSelection {
     selection: Option<Selection>,
@@ -58,13 +64,13 @@ struct EditRecord {
 pub(crate) enum InputAction {
     Insert(String),
     Paste(String),
-    Backspace,
-    Delete,
+    Backspace(bool),
+    Delete(bool),
     Cut,
     Undo,
     Redo,
     DeleteSurrounding(usize, usize),
-    Move { key: Key, extend: bool, document: bool },
+    Move { key: Key, modifiers: Modifiers },
     SelectAll,
     Copy,
 }
@@ -230,6 +236,51 @@ fn move_horizontal(doc: &mut DocumentText, point: Point, right: bool) -> Point {
     point
 }
 
+fn word_move(doc: &mut DocumentText, point: Point, right: bool) -> Point {
+    use egui::text_selection::text_cursor_state::{ccursor_next_word, ccursor_previous_word};
+    let range = doc.line_range(point.line).expect("selection line exists");
+    let (visible, truncated) = doc.preview_lines_from(point.line)
+        .expect("selection line exists").next().expect("selection line exists");
+    let byte = point.byte.min(visible.len());
+    let cursor = egui::text::CCursor::new(char_at(visible, byte));
+    if right {
+        if byte < visible.len() {
+            let next = ccursor_next_word(visible, cursor);
+            return Point { byte: byte_at(visible, usize::from(next.index)), next_row: true, ..point };
+        }
+        if truncated || point.line + 1 >= doc.line_count() {
+            return Point { byte, ..point };
+        }
+        let next_range = doc.line_range(point.line + 1).expect("next line exists");
+        let (next, next_truncated) = doc.preview_lines_from(point.line + 1)
+            .expect("next line exists").next().expect("next line exists");
+        let end = next_range.start + next.len();
+        let end = end + usize::from(!next_truncated && end < doc.len());
+        let text = &doc[range.end..end];
+        let next = ccursor_next_word(text, egui::text::CCursor::new(0));
+        let absolute = range.end + byte_at(text, usize::from(next.index));
+        let (line, byte) = doc.line_at_byte(absolute).expect("word boundary is valid");
+        Point { line, byte, next_row: true }
+    } else {
+        if byte > 0 {
+            let previous = ccursor_previous_word(visible, cursor);
+            return Point { byte: byte_at(visible, usize::from(previous.index)), next_row: true, ..point };
+        }
+        if point.line == 0 {
+            return point;
+        }
+        let previous_range = doc.line_range(point.line - 1).expect("previous line exists");
+        let (_, previous_truncated) = doc.preview_lines_from(point.line - 1)
+            .expect("previous line exists").next().expect("previous line exists");
+        if previous_truncated {
+            return point;
+        }
+        let text = &doc[previous_range.start..range.start];
+        let previous = ccursor_previous_word(text, egui::text::CCursor::new(text.chars().count()));
+        Point { line: point.line - 1, byte: byte_at(text, usize::from(previous.index)).min(previous_range.len()), next_row: true }
+    }
+}
+
 fn visual_move(
     ui: &egui::Ui, doc: &mut DocumentText, point: Point, font: &FontId, width: f32,
     key: Key, highlights: &PreviewHighlights<'_>,
@@ -277,7 +328,7 @@ fn visual_move(
 
 fn move_selection(
     ui: &egui::Ui, doc: &mut DocumentText, state: &mut PreviewSelection, fallback: Option<Point>,
-    font: &FontId, width: f32, key: Key, extend: bool, document: bool, highlights: &PreviewHighlights<'_>,
+    font: &FontId, width: f32, key: Key, modifiers: Modifiers, highlights: &PreviewHighlights<'_>,
 ) -> Option<(Point, Point)> {
     let (anchor, head) = match &state.selection {
         Some(Selection::Linear { anchor, head }) => (*anchor, *head),
@@ -288,23 +339,31 @@ fn move_selection(
         }
         None => { let point = fallback?; (point, point) }
     };
-    let collapse = !extend && (anchor.line, anchor.byte) != (head.line, head.byte)
+    let ctrl = modifiers.ctrl || (modifiers.command && !modifiers.mac_cmd);
+    let word = matches!(key, Key::ArrowLeft | Key::ArrowRight) && (ctrl || modifiers.alt);
+    let document = (matches!(key, Key::Home | Key::End) && ctrl)
+        || (matches!(key, Key::ArrowUp | Key::ArrowDown) && modifiers.command);
+    let collapse = !modifiers.shift && !word && !modifiers.mac_cmd && (anchor.line, anchor.byte) != (head.line, head.byte)
         && matches!(key, Key::ArrowLeft | Key::ArrowRight);
     let new_head = if collapse {
         if key == Key::ArrowLeft { anchor.min(head) } else { anchor.max(head) }
     } else if document {
-        if key == Key::Home {
+        if matches!(key, Key::Home | Key::ArrowUp) {
             Point { line: 0, byte: 0, next_row: true }
         } else {
             let line = doc.line_count() - 1;
             Point { line, byte: doc.line_range(line).expect("last line exists").len(), next_row: false }
         }
+    } else if word {
+        word_move(doc, head, key == Key::ArrowRight)
+    } else if modifiers.mac_cmd && matches!(key, Key::ArrowLeft | Key::ArrowRight) {
+        visual_move(ui, doc, head, font, width, if key == Key::ArrowLeft { Key::Home } else { Key::End }, highlights)
     } else if matches!(key, Key::ArrowLeft | Key::ArrowRight) {
         move_horizontal(doc, head, key == Key::ArrowRight)
     } else {
         visual_move(ui, doc, head, font, width, key, highlights)
     };
-    state.selection = Some(Selection::Linear { anchor: if extend { anchor } else { new_head }, head: new_head });
+    state.selection = Some(Selection::Linear { anchor: if modifiers.shift { anchor } else { new_head }, head: new_head });
     Some((head, new_head))
 }
 
@@ -314,29 +373,21 @@ fn key_movement(
 ) -> Option<usize> {
     let mut action = None;
     ui.input_mut(|input| {
-        for (modifiers, extend, document) in [
-            (Modifiers::COMMAND | Modifiers::SHIFT, true, true),
-            (Modifiers::COMMAND, false, true),
-            (Modifiers::SHIFT, true, false),
-            (Modifiers::NONE, false, false),
-        ] {
-            if !extend && !state.has_cursor() {
-                continue;
-            }
-            for key in [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown, Key::Home, Key::End] {
-                if document && !matches!(key, Key::Home | Key::End) {
-                    continue;
-                }
-                if input.consume_key(modifiers, key) {
-                    action = Some((key, extend, document));
-                    return;
+        for (index, event) in input.events.iter().enumerate() {
+            if let egui::Event::Key { key, pressed: true, modifiers, .. } = event {
+                if matches!(key, Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown | Key::Home | Key::End)
+                    && (modifiers.shift || state.has_cursor())
+                {
+                    action = Some((index, *key, *modifiers));
+                    break;
                 }
             }
         }
+        if let Some((index, _, _)) = action { input.events.remove(index); }
     });
-    let (key, extend, document) = action?;
+    let (_, key, modifiers) = action?;
     let fallback = Point { line: lines.first()?.line, byte: 0, next_row: true };
-    let (head, new_head) = move_selection(ui, doc, state, Some(fallback), font, width, key, extend, document, highlights)?;
+    let (head, new_head) = move_selection(ui, doc, state, Some(fallback), font, width, key, modifiers, highlights)?;
     if let Some(line) = lines.iter().find(|line| line.line == new_head.line && new_head.byte <= line.text_len) {
         let text = &line.galley.job.text[..line.text_len];
         let rect = line.galley.pos_from_cursor(cursor(new_head, text)).translate(line.pos.to_vec2());
@@ -401,6 +452,22 @@ fn copy_selection(ui: &egui::Ui, doc: &mut DocumentText, selection: &Selection, 
 
 fn ordered(anchor: Point, head: Point) -> (Point, Point) {
     if (anchor.line, anchor.byte) <= (head.line, head.byte) { (anchor, head) } else { (head, anchor) }
+}
+
+fn granular_bounds(doc: &mut DocumentText, point: Point, granularity: SelectionGranularity) -> (Point, Point) {
+    let (text, _) = doc.preview_lines_from(point.line)
+        .expect("selection line exists").next().expect("selection line exists");
+    let (start, end) = match granularity {
+        SelectionGranularity::Line => (0, text.len()),
+        SelectionGranularity::Word => {
+            use egui::text_selection::text_cursor_state::{ccursor_next_word, ccursor_previous_word};
+            let cursor = egui::text::CCursor::new(char_at(text, point.byte.min(text.len())));
+            let start = ccursor_previous_word(text, cursor);
+            let end = ccursor_next_word(text, cursor);
+            (byte_at(text, usize::from(start.index)), byte_at(text, usize::from(end.index)))
+        }
+    };
+    (Point { byte: start, next_row: true, ..point }, Point { byte: end, next_row: false, ..point })
 }
 
 fn offset(doc: &mut DocumentText, point: Point) -> usize {
@@ -494,8 +561,8 @@ fn apply_column_edit(
     if cut && !selected {
         return Ok(false);
     }
-    let (texts, backspace, delete) = match action {
-        InputAction::Insert(text) => (vec![text; targets.len()], false, false),
+    let (texts, backspace, delete, word) = match action {
+        InputAction::Insert(text) => (vec![text; targets.len()], false, false, false),
         InputAction::Paste(text) => {
             let lines = text.split('\n').collect::<Vec<_>>();
             if lines.len() > 1 && lines.len() != targets.len() {
@@ -503,23 +570,39 @@ fn apply_column_edit(
             }
             let texts = if lines.len() == 1 { vec![lines[0].to_owned(); targets.len()] }
                 else { lines.into_iter().map(str::to_owned).collect() };
-            (texts, false, false)
+            (texts, false, false, false)
         }
-        InputAction::Backspace => (vec![String::new(); targets.len()], true, false),
-        InputAction::Delete | InputAction::Cut => (vec![String::new(); targets.len()], false, true),
+        InputAction::Backspace(word) => (vec![String::new(); targets.len()], true, false, word),
+        InputAction::Delete(word) => (vec![String::new(); targets.len()], false, true, word),
+        InputAction::Cut => (vec![String::new(); targets.len()], false, true, false),
         InputAction::DeleteSurrounding(..) => return Err("IME surrounding deletion is not supported with column carets.".to_owned()),
         _ => unreachable!(),
     };
     for (target, text) in targets.iter_mut().zip(&texts) {
         if !selected && target.range.is_empty() {
             if backspace && target.padding > 0 {
-                target.padding -= 1;
+                target.padding = if word { 0 } else { target.padding - 1 };
             } else if backspace && target.range.start > target.line_start {
-                let ch = tab.text[target.line_start..target.range.start].chars().next_back().expect("previous character exists");
-                target.range.start -= ch.len_utf8();
+                if word {
+                    let (line, byte) = tab.text.line_at_byte(target.range.start).expect("caret is valid");
+                    let point = word_move(&mut tab.text, Point { line, byte, next_row: true }, false);
+                    target.range.start = offset(&mut tab.text, point).max(target.line_start);
+                } else {
+                    let ch = tab.text[target.line_start..target.range.start].chars().next_back().expect("previous character exists");
+                    target.range.start -= ch.len_utf8();
+                }
             } else if delete && target.padding == 0 && target.range.end < target.line_end {
-                let ch = tab.text[target.range.end..target.line_end].chars().next().expect("next character exists");
-                target.range.end += ch.len_utf8();
+                if word {
+                    let (line, byte) = tab.text.line_at_byte(target.range.end).expect("caret is valid");
+                    let point = word_move(&mut tab.text, Point { line, byte, next_row: true }, true);
+                    target.range.end = offset(&mut tab.text, point).min(target.line_end);
+                } else {
+                    let ch = tab.text[target.range.end..target.line_end].chars().next().expect("next character exists");
+                    target.range.end += ch.len_utf8();
+                }
+            }
+            if word && delete && target.truncated && target.padding == 0 && target.range.end >= target.visible_end {
+                return Err("Cannot edit beyond the visible long-line preview.".to_owned());
             }
         }
         if target.truncated && (target.range.end > target.visible_end
@@ -693,11 +776,11 @@ pub(crate) fn apply_edits(
                     }
                 }
             }
-            InputAction::Move { key, extend, document } => {
+            InputAction::Move { key, modifiers } => {
                 let highlights = PreviewHighlights::new(
                     &tab.search_highlights, tab.text.revision(), tab.highlight, tab.highlight_color, light,
                 );
-                if move_selection(ui, &mut tab.text, &mut state, None, font, width, key, extend, document, &highlights).is_some() {
+                if move_selection(ui, &mut tab.text, &mut state, None, font, width, key, modifiers, &highlights).is_some() {
                     state.scroll_to_cursor = true;
                     follow_cursor = true;
                     ui.ctx().request_repaint();
@@ -719,6 +802,8 @@ pub(crate) fn apply_edits(
             }
             action => {
                 let cut = matches!(&action, InputAction::Cut);
+                let backspace_word = matches!(&action, InputAction::Backspace(true));
+                let delete_word = matches!(&action, InputAction::Delete(true));
                 let Some(selection) = state.selection.clone() else { continue };
                 let Selection::Linear { anchor, head } = selection else {
                     match apply_column_edit(ui, tab, &mut state, selection, action, font, width, hidden, light) {
@@ -729,6 +814,13 @@ pub(crate) fn apply_edits(
                 };
                 let (mut first, mut last) = ordered(anchor, head);
                 let selected = (first.line, first.byte) != (last.line, last.byte);
+                if !selected && backspace_word && head.byte == 0 && head.line > 0
+                    && tab.text.preview_lines_from(head.line - 1)
+                        .expect("previous line exists").next().expect("previous line exists").1
+                {
+                    *message = Some("Cannot edit beyond the visible long-line preview.".to_owned());
+                    continue;
+                }
                 if selected && matches!(&action, InputAction::DeleteSurrounding(..)) {
                     *message = Some("IME surrounding deletion with a selection is not supported.".to_owned());
                     continue;
@@ -750,8 +842,12 @@ pub(crate) fn apply_edits(
                 match action {
                     InputAction::Insert(text) | InputAction::Paste(text) => inserted = text,
                     InputAction::Cut if selected => {}
-                    InputAction::Backspace if !selected => first = move_horizontal(&mut tab.text, head, false),
-                    InputAction::Delete if !selected => last = move_horizontal(&mut tab.text, head, true),
+                    InputAction::Backspace(word) if !selected => {
+                        first = if word { word_move(&mut tab.text, head, false) } else { move_horizontal(&mut tab.text, head, false) };
+                    }
+                    InputAction::Delete(word) if !selected => {
+                        last = if word { word_move(&mut tab.text, head, true) } else { move_horizontal(&mut tab.text, head, true) };
+                    }
                     InputAction::DeleteSurrounding(before, after) => {
                         first = head;
                         last = head;
@@ -766,12 +862,20 @@ pub(crate) fn apply_edits(
                             last = next;
                         }
                     }
-                    InputAction::Backspace | InputAction::Delete => {}
+                    InputAction::Backspace(_) | InputAction::Delete(_) => {}
                     InputAction::Cut => continue,
                     InputAction::Undo | InputAction::Redo | InputAction::Move { .. }
                     | InputAction::SelectAll | InputAction::Copy => unreachable!(),
                 }
                 if !selected {
+                    if delete_word {
+                        let (visible, truncated) = tab.text.preview_lines_from(last.line)
+                            .expect("cursor line exists").next().expect("cursor line exists");
+                        if truncated && last.byte >= visible.len() {
+                            *message = Some("Cannot edit beyond the visible long-line preview.".to_owned());
+                            continue;
+                        }
+                    }
                     let (visible, truncated) = tab.text.preview_lines_from(head.line)
                         .expect("cursor line exists").next().expect("cursor line exists");
                     if truncated && (head.byte > visible.len() || (head.byte == visible.len()
@@ -827,13 +931,14 @@ pub(crate) fn show(
     ui: &mut egui::Ui, doc: &mut DocumentText, state: &mut PreviewSelection,
     lines: &[DisplayedLine], clip: egui::Rect, font: &FontId, width: f32,
     focus_id: egui::Id, focus: bool, hidden: bool, editable: bool, highlights: &PreviewHighlights<'_>,
-) -> (Option<usize>, Vec<InputAction>) {
+) -> (Option<usize>, Vec<InputAction>, bool) {
     state.sync_revision(doc.revision());
     let response = ui.interact(clip, focus_id, egui::Sense::click_and_drag())
         .on_hover_cursor(egui::CursorIcon::Text);
     let (pressed, down, pos, modifiers) = ui.input(|input| (
         input.pointer.primary_pressed(), input.pointer.primary_down(), input.pointer.latest_pos(), input.modifiers,
     ));
+    let mut drag_scroll = false;
     if focus {
         response.request_focus();
     }
@@ -865,16 +970,34 @@ pub(crate) fn show(
                     None => {}
                 }
             }
-            let delta = if pos.y < clip.top() { (clip.top() - pos.y).min(60.0) }
+            let x = if width.is_finite() { 0.0 }
+                else if pos.x < clip.left() { (clip.left() - pos.x).min(60.0) }
+                else if pos.x > clip.right() { -(pos.x - clip.right()).min(60.0) } else { 0.0 };
+            let y = if pos.y < clip.top() { (clip.top() - pos.y).min(60.0) }
                 else if pos.y > clip.bottom() { -(pos.y - clip.bottom()).min(60.0) } else { 0.0 };
-            if delta != 0.0 {
-                ui.scroll_with_delta(egui::vec2(0.0, delta));
+            let delta = egui::vec2(x, y);
+            if delta != egui::Vec2::ZERO {
+                ui.scroll_with_delta(delta);
                 ui.ctx().request_repaint();
+                drag_scroll = true;
             }
         }
     }
     if !down {
         state.dragging = false;
+        if !modifiers.alt && !modifiers.shift {
+            let granularity = if response.triple_clicked() {
+                Some(SelectionGranularity::Line)
+            } else if response.double_clicked() {
+                Some(SelectionGranularity::Word)
+            } else {
+                None
+            };
+            if let Some((granularity, point)) = granularity.zip(pos.and_then(|pos| hit(lines, pos))) {
+                let (anchor, head) = granular_bounds(doc, point.point, granularity);
+                state.selection = Some(Selection::Linear { anchor, head });
+            }
+        }
     }
     let focused = ui.memory(|memory| memory.has_focus(focus_id));
     if focused && editable {
@@ -964,15 +1087,19 @@ pub(crate) fn show(
                     actions.push(InputAction::SelectAll);
                 }
                 egui::Event::Key { key, pressed: true, modifiers, .. }
-                    if !composing && !modifiers.alt && matches!(key, Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown | Key::Home | Key::End)
-                        && (!modifiers.command || matches!(key, Key::Home | Key::End)) => {
-                    actions.push(InputAction::Move { key: *key, extend: modifiers.shift, document: modifiers.command });
+                    if !composing && matches!(key, Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown | Key::Home | Key::End) => {
+                    actions.push(InputAction::Move { key: *key, modifiers: *modifiers });
+                }
+                egui::Event::Key { key, pressed: true, modifiers, .. }
+                    if !composing && (modifiers.ctrl || modifiers.alt || (modifiers.command && !modifiers.mac_cmd))
+                        && matches!(key, Key::Backspace | Key::Delete) => {
+                    actions.push(if *key == Key::Backspace { InputAction::Backspace(true) } else { InputAction::Delete(true) });
                 }
                 egui::Event::Key { key, pressed: true, modifiers, .. }
                     if !modifiers.command && !modifiers.alt && !composing => {
                     match key {
-                        Key::Backspace => actions.push(InputAction::Backspace),
-                        Key::Delete => actions.push(InputAction::Delete),
+                        Key::Backspace => actions.push(InputAction::Backspace(false)),
+                        Key::Delete => actions.push(InputAction::Delete(false)),
                         Key::Enter => actions.push(InputAction::Insert("\n".to_owned())),
                         Key::Tab if !modifiers.shift => actions.push(InputAction::Insert("\t".to_owned())),
                         _ => return true,
@@ -1122,7 +1249,7 @@ pub(crate) fn show(
             }
         }
     }
-    (scroll_to, actions)
+    (scroll_to, actions, drag_scroll)
 }
 
 pub(crate) fn paint_ime(ui: &egui::Ui, state: &PreviewSelection, lines: &[DisplayedLine], clip: egui::Rect, font: &FontId) {

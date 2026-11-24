@@ -119,9 +119,6 @@ impl App {
         if let Some(offset) = target_offset {
             scroll = scroll.vertical_scroll_offset(offset);
         }
-        if scroll_end {
-            scroll = scroll.horizontal_scroll_offset(0.0);
-        }
         let focus = std::mem::take(&mut self.focus_editor);
         let width_id = egui::Id::unique(("virtual_width", tab.id));
         let color = if self.light_theme { Color32::from_gray(50) } else { Color32::from_gray(212) };
@@ -162,8 +159,12 @@ impl App {
                 galley, text_len, terminated, newline_wraps: false,
             }).collect::<Vec<_>>();
             highlights.paint_background(ui, &rows, text_clip);
-            let (scroll_to, input) = preview_selection::show(ui, &mut tab.text, &mut tab.preview.selection, &rows, text_clip, &font, f32::INFINITY, focus_id, focus, hidden, !tab.tail, &highlights);
+            let (scroll_to, input, drag_scroll) = preview_selection::show(ui, &mut tab.text, &mut tab.preview.selection, &rows, text_clip, &font, f32::INFINITY, focus_id, focus, hidden, !tab.tail, &highlights);
             actions = input;
+            if drag_scroll && tab.tail {
+                tab.tail = false;
+                tab.scroll_to_end = false;
+            }
             if let Some(line) = scroll_to {
                 tab.scroll_to_goto = Some(line);
                 ui.ctx().request_repaint();
@@ -191,10 +192,10 @@ impl App {
                     Color32::from_gray(110),
                 );
             }
-            if scroll_end {
+            if scroll_end && !drag_scroll {
                 let bottom = origin.y + total as f32 * row_height;
                 // Apply the jump after layout so egui uses the new content bounds.
-                ui.scroll_with_delta(egui::vec2(0.0, clip.bottom() - bottom - ui.spacing().item_spacing.y));
+                ui.scroll_with_delta(egui::vec2(viewport.min.x, clip.bottom() - bottom - ui.spacing().item_spacing.y));
             } else if delta != 0.0 {
                 ui.scroll_with_delta(egui::vec2(0.0, delta));
             }

@@ -214,6 +214,9 @@ pub(crate) fn stop_tail_on_editor_scroll(ui: &egui::Ui, tab: &mut Tab, focus_id:
         ) || matches!(
             event, egui::Event::Key { key: Key::Home | Key::End, pressed: true, modifiers, .. }
                 if modifiers.command && !modifiers.alt
+        ) || matches!(
+            event, egui::Event::Key { key: Key::ArrowUp | Key::ArrowDown, pressed: true, modifiers, .. }
+                if modifiers.command && !modifiers.alt
         ));
         (input.pointer.hover_pos(), wheel, keyboard)
     });

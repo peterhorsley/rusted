@@ -803,6 +803,14 @@ impl App {
         if text == tab.text {
             return;
         }
+        if self.virtual_preview {
+            if let Err(error) = crate::preview_selection::replace_document(tab, text) {
+                self.message = Some(error.to_owned());
+                return;
+            }
+            self.focus_editor = true;
+            return;
+        }
         #[allow(deprecated)]
         let id = egui::Id::new(("editor", tab.id));
         let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
@@ -838,21 +846,16 @@ impl App {
             remember_history(&mut self.replace_history, &tab.replace_text);
         }
         if let Some(text) = replace_matches(&tab.text, &tab.filter_text, &tab.replace_text, tab.case_sensitive) {
-            if self.virtual_preview {
-                if let Err(error) = crate::preview_selection::replace_document(&mut self.tabs[self.active], text) {
-                    self.message = Some(error.to_owned());
-                    return;
-                }
-                self.focus_editor = true;
-            } else {
-                self.replace_tab_text(ctx, text);
-            }
+            self.replace_tab_text(ctx, text);
             self.update_filter(false);
         }
     }
 
     pub(crate) fn format_current_json(&mut self, ctx: &egui::Context) {
         let tab = &self.tabs[self.active];
+        if tab.tail || self.browser.is_some() {
+            return;
+        }
         match format_json(&tab.text) {
             Ok(formatted) => {
                 self.message = None;

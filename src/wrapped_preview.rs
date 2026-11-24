@@ -203,8 +203,12 @@ impl App {
                 line, pos: egui::pos2(origin.x + gutter_width, origin.y + y), galley, text_len, terminated, newline_wraps,
             }).collect::<Vec<_>>();
             highlights.paint_background(ui, &rows, text_clip);
-            let (scroll_to, input) = preview_selection::show(ui, &mut tab.text, &mut tab.preview.selection, &rows, text_clip, &font, width, focus_id, focus, hidden, !tab.tail, &highlights);
+            let (scroll_to, input, drag_scroll) = preview_selection::show(ui, &mut tab.text, &mut tab.preview.selection, &rows, text_clip, &font, width, focus_id, focus, hidden, !tab.tail, &highlights);
             actions = input;
+            if drag_scroll && tab.tail {
+                tab.tail = false;
+                tab.scroll_to_end = false;
+            }
             if let Some(line) = scroll_to {
                 tab.scroll_to_goto = Some(line);
                 ui.ctx().request_repaint();
@@ -228,7 +232,7 @@ impl App {
                     egui::Align2::RIGHT_TOP, (row.line + 1).to_string(), font.clone(), Color32::from_gray(110),
                 );
             }
-            if end && jump.is_none() {
+            if end && jump.is_none() && !drag_scroll {
                 let bottom = origin.y + index.prefix(total) as f32 * row_height;
                 // Apply the jump after layout so egui uses the new content bounds.
                 ui.scroll_with_delta(egui::vec2(0.0, clip.bottom() - bottom - ui.spacing().item_spacing.y));
