@@ -3563,27 +3563,173 @@ fn tail_keeps_latest_line_visible_after_repeated_appends() {
                             "virtual={virtual_preview} wrap={wrap} append={n} frame={step}: bottom drifted {initial} -> {bottom}");
                     }
                 }
-                if n == 0 && virtual_preview {
-                    let before = app.status.1;
-                    draw(&mut app, &latest, vec![
-                        egui::Event::PointerMoved(egui::pos2(200.0, 200.0)),
-                        egui::Event::MouseWheel {
-                            unit: egui::MouseWheelUnit::Point, delta: egui::Vec2::ZERO,
-                            phase: egui::TouchPhase::Start, source: egui::MouseWheelSource::Wheel,
-                            modifiers: Modifiers::NONE,
-                        },
-                        egui::Event::MouseWheel {
-                            unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, 400.0),
-                            phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel,
-                            modifiers: Modifiers::NONE,
-                        },
-                    ]);
-                    for _ in 0..5 { draw(&mut app, &latest, vec![]); }
-                    assert!(app.status.1 < before, "tailing must still allow manual scrolling");
-                }
             }
         }
     }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn tail_stops_when_main_editor_is_scrolled() {
+    for virtual_preview in [false, true] {
+        for wrap in [false, true] {
+            for input in ["wheel", "scrollbar", "page", "arrow", "document"] {
+                let ctx = egui::Context::default();
+                let mut app = test_app();
+                app.virtual_preview = virtual_preview;
+                app.tabs[0].word_wrap = wrap;
+                app.tabs[0].text = (0..1000).map(|i| format!("row {i:04}\n")).collect::<String>().into();
+                app.tabs[0].tail = true;
+                app.tabs[0].scroll_to_end = true;
+                app.new_tab(None, "other".into(), false, 0);
+                app.tabs[1].tail = true;
+                app.active = 0;
+                frame(&ctx, &mut app, vec![], false);
+                frame(&ctx, &mut app, vec![], false);
+                assert!(app.tabs[0].tail);
+                match input {
+                    "wheel" => {
+                        frame(&ctx, &mut app, vec![
+                            egui::Event::PointerMoved(egui::pos2(200.0, 200.0)),
+                            egui::Event::MouseWheel {
+                                unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, 180.0),
+                                phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel,
+                                modifiers: Modifiers::NONE,
+                            },
+                        ], false);
+                    }
+                    "scrollbar" => {
+                        let pos = egui::pos2(795.0, 450.0);
+                        frame(&ctx, &mut app, vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE,
+                            },
+                        ], false);
+                    }
+                    "page" => {
+                        frame(&ctx, &mut app, vec![key_event(Key::PageUp, Modifiers::NONE)], false);
+                    }
+                    "arrow" => {
+                        frame(&ctx, &mut app, vec![key_event(Key::ArrowUp, Modifiers::NONE)], false);
+                    }
+                    "document" => {
+                        frame(&ctx, &mut app, vec![key_event(Key::Home, Modifiers::COMMAND)], false);
+                    }
+                    _ => unreachable!(),
+                }
+                assert!(!app.tabs[0].tail, "virtual={virtual_preview} wrap={wrap} input={input}");
+                assert!(app.tabs[1].tail, "scrolling must not stop another tab");
+            }
+        }
+    }
+}
+
+#[test]
+fn tail_stops_when_horizontal_scrollbar_is_used() {
+    for virtual_preview in [false, true] {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.virtual_preview = virtual_preview;
+        app.tabs[0].text = format!("{}\n", "wide text ".repeat(200)).into();
+        app.tabs[0].tail = true;
+        frame(&ctx, &mut app, vec![], false);
+        frame(&ctx, &mut app, vec![], false);
+        let pos = egui::pos2(300.0, 595.0);
+        frame(&ctx, &mut app, vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE,
+            },
+        ], false);
+        assert!(!app.tabs[0].tail, "virtual={virtual_preview}");
+    }
+}
+
+#[test]
+fn tail_stays_enabled_when_editor_is_clicked_or_ignores_non_scroll_wheel_events() {
+    for virtual_preview in [false, true] {
+        for wrap in [false, true] {
+            let ctx = egui::Context::default();
+            let mut app = test_app();
+            app.virtual_preview = virtual_preview;
+            app.tabs[0].word_wrap = wrap;
+            app.tabs[0].tail = true;
+            frame(&ctx, &mut app, vec![], false);
+            let pos = egui::pos2(200.0, 100.0);
+            frame(&ctx, &mut app, vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE,
+                },
+            ], false);
+            assert!(app.tabs[0].tail, "click must not stop tailing");
+            frame(&ctx, &mut app, vec![egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE,
+            }], false);
+            frame(&ctx, &mut app, vec![
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point, delta: egui::Vec2::ZERO,
+                    phase: egui::TouchPhase::Start, source: egui::MouseWheelSource::Wheel,
+                    modifiers: Modifiers::NONE,
+                },
+            ], false);
+            assert!(app.tabs[0].tail, "zero-delta wheel must not stop tailing");
+            frame(&ctx, &mut app, vec![
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, 100.0),
+                    phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel,
+                    modifiers: Modifiers::COMMAND,
+                },
+            ], false);
+            assert!(app.tabs[0].tail, "zoom must not stop tailing");
+            frame(&ctx, &mut app, vec![
+                egui::Event::PointerMoved(egui::pos2(900.0, 200.0)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, 100.0),
+                    phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel,
+                    modifiers: Modifiers::NONE,
+                },
+            ], false);
+            assert!(app.tabs[0].tail, "scrolling outside the editor must not stop tailing");
+        }
+    }
+}
+
+#[test]
+fn scrolling_stops_tail_polls_until_tail_is_reenabled() {
+    use std::io::Write;
+    let path = std::env::temp_dir().join(format!(
+        "rusted-stop-tail-{}-{}.txt", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    std::fs::write(&path, "original\n").unwrap();
+    let mut writer = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.virtual_preview = true;
+    app.tabs.clear();
+    app.open_startup_file(path.clone(), true);
+    frame(&ctx, &mut app, vec![], false);
+    writer.write_all(b"first\n").unwrap();
+    app.update_filter(true);
+    assert!(app.tabs[0].scroll_to_end);
+    frame(&ctx, &mut app, vec![
+        egui::Event::PointerMoved(egui::pos2(200.0, 200.0)),
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, 100.0),
+            phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel,
+            modifiers: Modifiers::NONE,
+        },
+    ], false);
+    assert!(!app.tabs[0].tail && !app.tabs[0].scroll_to_end);
+    writer.write_all(b"second\n").unwrap();
+    app.update_filter(true);
+    assert_eq!(app.tabs[0].text, "original\nfirst\n");
+    app.toggle_tail();
+    assert!(app.tabs[0].tail);
+    assert_eq!(app.tabs[0].text, "original\nfirst\nsecond\n");
+    drop(writer);
     std::fs::remove_file(path).unwrap();
 }
 

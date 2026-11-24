@@ -195,6 +195,47 @@ pub(crate) fn user_interacted(ui: &egui::Ui, rect: egui::Rect) -> bool {
     interacted && pos.is_some_and(|p| rect.contains(p) && ui.ctx().layer_id_at(p) == Some(ui.layer_id()))
 }
 
+pub(crate) fn stop_tail_on_editor_scroll(ui: &egui::Ui, tab: &mut Tab, focus_id: egui::Id) {
+    if !tab.tail {
+        return;
+    }
+    let rect = ui.available_rect_before_wrap();
+    let focused = ui.memory(|memory| memory.has_focus(focus_id));
+    let (pos, wheel, keyboard) = ui.input(|input| {
+        let wheel = input.raw.events.iter().any(|event| matches!(
+            event, egui::Event::MouseWheel { delta, modifiers, .. } if *delta != egui::Vec2::ZERO && !modifiers.command
+        ));
+        let keyboard = focused && input.events.iter().any(|event| matches!(
+            event, egui::Event::Key { key: Key::PageUp | Key::PageDown, pressed: true, modifiers, .. }
+                if !modifiers.alt && !modifiers.command
+        ) || matches!(
+            event, egui::Event::Key { key: Key::ArrowUp | Key::ArrowDown, pressed: true, modifiers, .. }
+                if !modifiers.alt && !modifiers.command && !modifiers.shift
+        ) || matches!(
+            event, egui::Event::Key { key: Key::Home | Key::End, pressed: true, modifiers, .. }
+                if modifiers.command && !modifiers.alt
+        ));
+        (input.pointer.hover_pos(), wheel, keyboard)
+    });
+    let wheel_over_editor = wheel && pos.is_some_and(|pos| {
+        rect.contains(pos) && ui.ctx().layer_id_at(pos) == Some(ui.layer_id())
+    });
+    if wheel_over_editor || keyboard {
+        tab.tail = false;
+        tab.scroll_to_end = false;
+    }
+}
+
+pub(crate) fn stop_tail_on_scrollbar(ui: &egui::Ui, tab: &mut Tab, scroll_id: egui::Id) {
+    // egui derives each scrollbar's interaction ID from the scroll area and axis.
+    if tab.tail && (0_usize..2).any(|axis| ui.ctx().read_response(scroll_id.with(axis))
+        .is_some_and(|response| response.is_pointer_button_down_on()))
+    {
+        tab.tail = false;
+        tab.scroll_to_end = false;
+    }
+}
+
 impl App {
     pub(crate) fn editor_ui(&mut self, ui: &mut egui::Ui) {
         if self.virtual_preview {
@@ -203,11 +244,12 @@ impl App {
         }
         let font = FontId::monospace(self.font_size);
         let tab = &mut self.tabs[self.active];
+        #[allow(deprecated)]
+        let id = egui::Id::new(("editor", tab.id));
+        stop_tail_on_editor_scroll(ui, tab, id);
         let wrap = tab.word_wrap;
         let hidden = tab.hidden_chars;
         let scroll_end = std::mem::take(&mut tab.scroll_to_end);
-        #[allow(deprecated)]
-        let id = egui::Id::new(("editor", tab.id));
         if self.pending_edit.as_ref().is_some_and(|pending| pending.tab_id != tab.id) {
             self.pending_edit = None;
         }
@@ -288,7 +330,7 @@ impl App {
             .id_salt(("scroll", tab.id))
             .auto_shrink([false, false]);
         let scroll_area = if scroll_end { scroll_area.horizontal_scroll_offset(0.0).animated(false) } else { scroll_area };
-        scroll_area.show(ui, |ui| {
+        let scroll_output = scroll_area.show(ui, |ui| {
                 let clip = ui.clip_rect();
                 let area = egui::Rect::from_min_max(
                     egui::pos2(clip.left() + gutter_w, clip.top()),
@@ -531,6 +573,7 @@ impl App {
                     tab.filter.applied = None;
                 }
             });
+        stop_tail_on_scrollbar(ui, tab, scroll_output.id);
         if highlights.active && highlights.snapshot != tab.text {
             highlights.edited(&tab.text);
             ui.ctx().request_repaint();

@@ -74,6 +74,8 @@ impl App {
     pub(crate) fn wrapped_preview_ui(&mut self, ui: &mut egui::Ui) {
         ui.label("Wrapped scrollbar positions are estimated until lines have been viewed.");
         let tab = &mut self.tabs[self.active];
+        let focus_id = egui::Id::unique(("virtual_preview", tab.id));
+        crate::editor::stop_tail_on_editor_scroll(ui, tab, focus_id);
         let total = tab.text.line_count();
         let font = FontId::monospace(self.font_size);
         // Galleys round row heights to device pixels; the raw font metric does not.
@@ -120,7 +122,6 @@ impl App {
         } else {
             None
         };
-        let focus_id = egui::Id::unique(("virtual_preview", tab.id));
         let focused = ui.memory(|memory| memory.has_focus(focus_id));
         let mut delta = 0.0;
         let mut end = std::mem::take(&mut tab.scroll_to_end);
@@ -171,7 +172,7 @@ impl App {
         let mut first_visible_row = 0;
         let mut last_visible = 0;
         let mut actions = Vec::new();
-        scroll.show_viewport(ui, |ui, viewport| {
+        let scroll_output = scroll.show_viewport(ui, |ui, viewport| {
             let row = (viewport.min.y / row_height).max(0.0).floor() as usize;
             let first = index.line_at(row);
             first_visible = first;
@@ -235,6 +236,7 @@ impl App {
                 ui.scroll_with_delta(egui::vec2(0.0, delta));
             }
         });
+        crate::editor::stop_tail_on_scrollbar(ui, tab, scroll_output.id);
         tab.preview.anchor = first_visible;
         tab.preview.anchor_row = first_visible_row;
         self.status = (total, first_visible + 1, 1);

@@ -69,6 +69,8 @@ impl App {
         }
 
         let tab = &mut self.tabs[self.active];
+        let focus_id = egui::Id::unique(("virtual_preview", tab.id));
+        crate::editor::stop_tail_on_editor_scroll(ui, tab, focus_id);
         let total = tab.text.line_count();
         let font = FontId::monospace(self.font_size);
         let row_height = ui.fonts_mut(|fonts| fonts.row_height(&font));
@@ -76,7 +78,6 @@ impl App {
         let marker_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font, '¶'));
         let gutter_width = char_width * (total.to_string().len().max(3) as f32 + 2.0);
         let area_height = ui.available_height();
-        let focus_id = egui::Id::unique(("virtual_preview", tab.id));
         let focused = ui.memory(|memory| memory.has_focus(focus_id));
         let mut delta = 0.0;
         let mut target_offset = None;
@@ -131,7 +132,7 @@ impl App {
         let mut first_visible = 0;
         let mut last_visible = 0;
         let mut actions = Vec::new();
-        scroll.show_viewport(ui, |ui, viewport| {
+        let scroll_output = scroll.show_viewport(ui, |ui, viewport| {
             let first = ((viewport.min.y / row_height).floor() as usize).min(total - 1);
             let end = ((viewport.max.y / row_height).ceil() as usize + 1).min(total);
             first_visible = first;
@@ -198,6 +199,7 @@ impl App {
                 ui.scroll_with_delta(egui::vec2(0.0, delta));
             }
         });
+        crate::editor::stop_tail_on_scrollbar(ui, tab, scroll_output.id);
         self.status = (total, first_visible + 1, 1);
         tab.preview.anchor = first_visible;
         if let Some(line) = preview_selection::apply_edits(ui, tab, actions, &mut self.message, &font, f32::INFINITY, hidden, self.light_theme) {
