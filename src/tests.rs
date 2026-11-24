@@ -1049,9 +1049,15 @@ fn profile_virtual_tailing() {
                     redraws.push(redraw_start.elapsed());
                     samples.push(start.elapsed());
                     assert!(app.tabs[0].text.ends_with("needle tail\n"));
-                    assert!(output.shapes.iter().any(|shape| matches!(
-                        &shape.shape, egui::Shape::Text(row) if row.galley.job.text == "needle tail"
-                    )), "new tail line must be rendered");
+                    let (bottom, clip) = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                        egui::Shape::Text(row) if row.galley.job.text == "needle tail" => {
+                            Some((row.pos.y + row.galley.rect.bottom(), shape.clip_rect))
+                        }
+                        _ => None,
+                    }).max_by(|a, b| a.0.total_cmp(&b.0)).expect("new tail line must be rendered");
+                    assert!(bottom <= clip.bottom() + 1.0 && clip.bottom() - bottom <= 32.0,
+                        "tail line must be at the bottom: bytes={} wrap={wrap} search={search} bottom={bottom} clip={clip:?}",
+                        chunk.len() * copies);
                     if search {
                         assert!(app.tabs[0].filter.results.iter().any(|(_, text, _)| text == "needle tail"));
                     }
@@ -3489,6 +3495,95 @@ fn tail_poll_highlights_appended_matches() {
     std::fs::write(&path, "hit\nmiss\nHIT\n").unwrap();
     app.update_filter(true);
     assert_eq!(app.tabs[0].search_highlights.lines.iter().map(|r| r.len()).collect::<Vec<_>>(), vec![1, 0, 1, 0]);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn tail_keeps_latest_line_visible_after_repeated_appends() {
+    use std::io::Write;
+    let path = std::env::temp_dir().join(format!(
+        "rusted-tail-follow-{}-{}.txt", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    for virtual_preview in [false, true] {
+        for wrap in [false, true] {
+            std::fs::write(&path, (0..100).map(|i| format!("row {i:04}\n")).collect::<String>()).unwrap();
+            let mut writer = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            let ctx = egui::Context::default();
+            let mut app = test_app();
+            app.tabs.clear();
+            app.virtual_preview = virtual_preview;
+            app.open_startup_file(path.clone(), true);
+            app.tabs[0].word_wrap = wrap;
+            let mut time = 0.0;
+            let mut draw = |app: &mut App, latest: &str, events: Vec<egui::Event>| {
+                time += 1.0 / 60.0;
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| app.editor_ui(ui));
+                let latest_rect = output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if virtual_preview && text.galley.job.text == latest => {
+                        Some((text.pos.y, text.pos.y + text.galley.rect.bottom(), shape.clip_rect))
+                    }
+                    egui::Shape::Text(text) if !virtual_preview && text.galley.job.text.ends_with(&format!("{latest}\n")) => {
+                        let row = &text.galley.rows[text.galley.rows.len() - 2];
+                        Some((text.pos.y + row.rect().top(), text.pos.y + row.rect().bottom(), shape.clip_rect))
+                    }
+                    _ => None,
+                });
+                output.textures_delta.clear();
+                latest_rect
+            };
+            for _ in 0..30 { draw(&mut app, "row 0099", vec![]); }
+            for n in 0..3 {
+                let latest = format!("tail {n}");
+                if n == 2 {
+                    for i in 0..100 { writeln!(writer, "extra {i}").unwrap(); }
+                }
+                writeln!(writer, "{latest}").unwrap();
+                app.update_filter(true);
+                let mut first_bottom = None;
+                for step in 0..30 {
+                    let rect = draw(&mut app, &latest, vec![]);
+                    if step >= 2 {
+                        let (top, bottom, clip) = rect.unwrap_or_else(|| panic!(
+                            "latest line must be rendered: virtual={virtual_preview} wrap={wrap} append={n} frame={step} first={}",
+                            app.status.1,
+                        ));
+                        assert!(top >= clip.top() - 1.0 && bottom <= clip.bottom() + 1.0,
+                            "virtual={virtual_preview} wrap={wrap} append={n} frame={step}: {top}..{bottom} clip={clip:?}");
+                        assert!(clip.bottom() - bottom <= 25.0,
+                            "virtual={virtual_preview} wrap={wrap} append={n} frame={step}: last line is not at the bottom");
+                        let initial = *first_bottom.get_or_insert(bottom);
+                        assert!((bottom - initial).abs() <= 2.0,
+                            "virtual={virtual_preview} wrap={wrap} append={n} frame={step}: bottom drifted {initial} -> {bottom}");
+                    }
+                }
+                if n == 0 && virtual_preview {
+                    let before = app.status.1;
+                    draw(&mut app, &latest, vec![
+                        egui::Event::PointerMoved(egui::pos2(200.0, 200.0)),
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point, delta: egui::Vec2::ZERO,
+                            phase: egui::TouchPhase::Start, source: egui::MouseWheelSource::Wheel,
+                            modifiers: Modifiers::NONE,
+                        },
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, 400.0),
+                            phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ]);
+                    for _ in 0..5 { draw(&mut app, &latest, vec![]); }
+                    assert!(app.status.1 < before, "tailing must still allow manual scrolling");
+                }
+            }
+        }
+    }
     std::fs::remove_file(path).unwrap();
 }
 

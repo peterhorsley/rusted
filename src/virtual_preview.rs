@@ -102,9 +102,6 @@ impl App {
             });
         }
         let scroll_end = std::mem::take(&mut tab.scroll_to_end);
-        if scroll_end {
-            target_offset = Some((total as f32 * row_height - area_height).max(0.0));
-        }
         if std::mem::take(&mut tab.scroll_to_highlight) {
             if let Some(line) = tab.highlight {
                 target_offset = Some((line as f32 * row_height - area_height / 2.0).max(0.0));
@@ -116,6 +113,7 @@ impl App {
         let mut scroll = egui::ScrollArea::both()
             .id_salt(("virtual_scroll", tab.id))
             .auto_shrink([false, false])
+            .stick_to_bottom(tab.tail && target_offset.is_none())
             .animated(false);
         if let Some(offset) = target_offset {
             scroll = scroll.vertical_scroll_offset(offset);
@@ -192,7 +190,11 @@ impl App {
                     Color32::from_gray(110),
                 );
             }
-            if delta != 0.0 {
+            if scroll_end {
+                let bottom = origin.y + total as f32 * row_height;
+                // Apply the jump after layout so egui uses the new content bounds.
+                ui.scroll_with_delta(egui::vec2(0.0, clip.bottom() - bottom - ui.spacing().item_spacing.y));
+            } else if delta != 0.0 {
                 ui.scroll_with_delta(egui::vec2(0.0, delta));
             }
         });

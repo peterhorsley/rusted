@@ -151,7 +151,7 @@ impl App {
             measure_last_page(ui, &mut tab.text, index, &font, width, marker_width, &highlights, page_rows);
         }
         if end {
-            target_offset = Some((index.prefix(total) as f32 * row_height - area_height).max(0.0));
+            target_offset = None;
         }
         if let Some(line) = jump {
             let bottom = (index.prefix(total) as f32 * row_height - area_height).max(0.0);
@@ -161,6 +161,7 @@ impl App {
             .id_salt(("wrapped_virtual_scroll", tab.id))
             .content_margin(0)
             .auto_shrink([false, false])
+            .stick_to_bottom(tab.tail && target_offset.is_none())
             .animated(false);
         if let Some(offset) = target_offset {
             scroll = scroll.vertical_scroll_offset(offset);
@@ -226,7 +227,11 @@ impl App {
                     egui::Align2::RIGHT_TOP, (row.line + 1).to_string(), font.clone(), Color32::from_gray(110),
                 );
             }
-            if delta != 0.0 {
+            if end && jump.is_none() {
+                let bottom = origin.y + index.prefix(total) as f32 * row_height;
+                // Apply the jump after layout so egui uses the new content bounds.
+                ui.scroll_with_delta(egui::vec2(0.0, clip.bottom() - bottom - ui.spacing().item_spacing.y));
+            } else if delta != 0.0 {
                 ui.scroll_with_delta(egui::vec2(0.0, delta));
             }
         });

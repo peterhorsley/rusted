@@ -27,6 +27,8 @@ and a warning when the document contains truncated lines; mouse and
 rectangular selection cannot target the hidden remainder, although Ctrl+A
 copies it. Typing, deletion, paste, cut, selection replacement and undo/redo
 are supported, including rectangular selections; tailing remains read-only.
+Tailing follows new content at the bottom; scrolling away remains possible
+until the next file update.
 Rectangular edits operate on visual rows, pad short rows with spaces when
 inserting, and leave column carets for continued editing. Single-line paste
 is repeated on each row; multiline paste must have exactly one line per row.
