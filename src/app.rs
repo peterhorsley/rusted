@@ -838,7 +838,15 @@ impl App {
             remember_history(&mut self.replace_history, &tab.replace_text);
         }
         if let Some(text) = replace_matches(&tab.text, &tab.filter_text, &tab.replace_text, tab.case_sensitive) {
-            self.replace_tab_text(ctx, text);
+            if self.virtual_preview {
+                if let Err(error) = crate::preview_selection::replace_document(&mut self.tabs[self.active], text) {
+                    self.message = Some(error.to_owned());
+                    return;
+                }
+                self.focus_editor = true;
+            } else {
+                self.replace_tab_text(ctx, text);
+            }
             self.update_filter(false);
         }
     }

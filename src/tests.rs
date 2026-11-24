@@ -1865,7 +1865,7 @@ fn virtual_preview_warns_when_tail_extends_line_past_limit() {
 }
 
 #[test]
-fn virtual_preview_menu_switch_preserves_text_and_disables_replace() {
+fn virtual_preview_menu_switch_preserves_text() {
     let ctx = egui::Context::default();
     let mut app = test_app();
     let original = app.tabs[0].text.to_string();
@@ -1873,13 +1873,6 @@ fn virtual_preview_menu_switch_preserves_text_and_disables_replace() {
     let output = goto_click(&ctx, &mut app, find_label(&output, "Program"));
     goto_click(&ctx, &mut app, find_label(&output, "Enable virtual preview"));
     assert!(app.virtual_preview);
-    app.tabs[0].filter_open = true;
-    app.tabs[0].filter_text = "abc".into();
-    app.tabs[0].replace_text = "replacement".into();
-    app.apply_search();
-    let output = goto_frame(&ctx, &mut app, vec![]);
-    goto_click(&ctx, &mut app, find_label(&output, "Replace all"));
-    assert_eq!(app.tabs[0].text, original);
     let output = goto_frame(&ctx, &mut app, vec![]);
     let output = goto_click(&ctx, &mut app, find_label(&output, "Program"));
     goto_click(&ctx, &mut app, find_label(&output, "Disable virtual preview"));
@@ -3961,70 +3954,196 @@ fn replace_matches_handles_case_unicode_empty_and_nonoverlapping_matches() {
 }
 
 #[test]
+fn replace_all_keyboard_activation_keeps_focus_without_inserting_space() {
+    for (virtual_preview, wrap) in [(false, false), (true, false), (true, true)] {
+        for (key, split_text_event) in [(Key::Space, false), (Key::Space, true), (Key::Enter, false)] {
+            let ctx = egui::Context::default();
+            let mut app = test_app();
+            app.virtual_preview = virtual_preview;
+            app.tabs[0].word_wrap = wrap;
+            app.tabs[0].text = "foo foo".into();
+            app.tabs[0].filter_open = true;
+            app.tabs[0].filter_text = "foo".into();
+            app.tabs[0].replace_text = "bar".into();
+            let output = goto_frame(&ctx, &mut app, vec![]);
+            let replace_field = find_label(&output, "Replace:");
+            let button = find_label(&output, "Replace all");
+            goto_click(&ctx, &mut app, egui::pos2(replace_field.x + 100.0, replace_field.y));
+            let mut button_id = None;
+            for _ in 0..10 {
+                goto_frame(&ctx, &mut app, vec![key_event(Key::Tab, Modifiers::NONE)]);
+                let focus = ctx.memory(|memory| memory.focused());
+                if focus.and_then(|id| ctx.read_response(id))
+                    .is_some_and(|response| response.rect.contains(button))
+                {
+                    button_id = focus;
+                    break;
+                }
+                goto_frame(&ctx, &mut app, vec![egui::Event::Key {
+                    key: Key::Tab, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE,
+                }]);
+            }
+            let button_id = button_id.expect("Tab must reach Replace all");
+            let mut events = vec![key_event(key, Modifiers::NONE)];
+            if key == Key::Space && !split_text_event {
+                events.push(egui::Event::Text(" ".into()));
+            }
+            goto_frame(&ctx, &mut app, events);
+            if split_text_event {
+                goto_frame(&ctx, &mut app, vec![egui::Event::Text(" ".into())]);
+            }
+            assert_eq!(app.tabs[0].text, "bar bar", "virtual={virtual_preview}, wrap={wrap}, key={key:?}, split={split_text_event}");
+            assert!(ctx.memory(|memory| memory.has_focus(button_id)), "Replace all should retain keyboard focus");
+            goto_frame(&ctx, &mut app, vec![]);
+            goto_click(&ctx, &mut app, egui::pos2(200.0, 100.0));
+            goto_frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)]);
+            assert_eq!(app.tabs[0].text, "foo foo");
+            goto_frame(&ctx, &mut app, vec![egui::Event::Text(" ".into())]);
+            assert_eq!(app.tabs[0].text.len(), "foo foo".len() + 1);
+            assert_eq!(app.tabs[0].text.replace(' ', ""), "foofoo");
+        }
+    }
+}
+
+#[test]
 fn replace_all_ui_updates_active_tab_results_and_supports_undo_redo() {
-    let ctx = egui::Context::default();
-    let mut app = test_app();
-    app.tabs.clear();
-    app.new_tab(Some(PathBuf::from("test.txt")), "foo FOO\nfoo\nother".into(), false, 0);
-    app.new_tab(None, "foo other tab".into(), false, 0);
-    app.active = 0;
-    let output = goto_frame(&ctx, &mut app, vec![]);
-    let output = goto_click(&ctx, &mut app, find_label(&output, "File"));
-    let output = goto_click(&ctx, &mut app, find_label(&output, "Find / Replace"));
-    assert!(app.tabs[0].filter_open);
-    assert!(find_label(&output, "Replace:").y > find_label(&output, "Find:").y);
-    app.tabs[0].filter_text = "foo".into();
-    app.tabs[0].replace_text = "bar".into();
-    app.apply_search();
-    assert_eq!(app.tabs[0].filter.results.len(), 2);
-    let output = goto_frame(&ctx, &mut app, vec![]);
-    goto_click(&ctx, &mut app, find_label(&output, "Replace all"));
-    assert_eq!(app.tabs[0].text, "bar bar\nbar\nother");
-    assert_eq!(app.tabs[1].text, "foo other tab");
-    assert!(app.tabs[0].dirty);
-    assert!(app.tabs[0].filter.results.is_empty());
-    assert!(app.tabs[0].search_highlights.lines.iter().all(Vec::is_empty));
-    goto_frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)]);
-    assert_eq!(app.tabs[0].text, "foo FOO\nfoo\nother");
-    assert!(!app.tabs[0].dirty);
-    app.update_filter(false);
-    assert_eq!(app.tabs[0].filter.results.len(), 2);
-    goto_frame(&ctx, &mut app, vec![key_event(Key::Y, Modifiers::COMMAND)]);
-    assert_eq!(app.tabs[0].text, "bar bar\nbar\nother");
+    for (virtual_preview, wrap) in [(false, false), (true, false), (true, true)] {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.virtual_preview = virtual_preview;
+        app.tabs.clear();
+        app.new_tab(Some(PathBuf::from("test.txt")), "foo FOO\nfoo\nother".into(), false, 0);
+        app.tabs[0].word_wrap = wrap;
+        app.new_tab(None, "foo other tab".into(), false, 0);
+        app.active = 0;
+        let output = goto_frame(&ctx, &mut app, vec![]);
+        let output = goto_click(&ctx, &mut app, find_label(&output, "File"));
+        let output = goto_click(&ctx, &mut app, find_label(&output, "Find / Replace"));
+        assert!(app.tabs[0].filter_open);
+        assert!(find_label(&output, "Replace:").y > find_label(&output, "Find:").y);
+        app.tabs[0].filter_text = "foo".into();
+        app.tabs[0].replace_text = "bar".into();
+        app.apply_search();
+        assert_eq!(app.tabs[0].filter.results.len(), 2);
+        let output = goto_frame(&ctx, &mut app, vec![]);
+        goto_click(&ctx, &mut app, find_label(&output, "Replace all"));
+        assert_eq!(app.tabs[0].text, "bar bar\nbar\nother");
+        assert_eq!(app.tabs[1].text, "foo other tab");
+        assert!(app.tabs[0].dirty);
+        assert!(app.tabs[0].filter.results.is_empty());
+        assert!(app.tabs[0].search_highlights.lines.iter().all(Vec::is_empty));
+        goto_frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)]);
+        assert_eq!(app.tabs[0].text, "foo FOO\nfoo\nother");
+        assert!(!app.tabs[0].dirty);
+        app.update_filter(false);
+        assert_eq!(app.tabs[0].filter.results.len(), 2);
+        goto_frame(&ctx, &mut app, vec![key_event(Key::Y, Modifiers::COMMAND)]);
+        assert_eq!(app.tabs[0].text, "bar bar\nbar\nother");
+    }
 }
 
 #[test]
 fn replace_all_respects_tail_noops_case_and_per_tab_input() {
+    for (virtual_preview, wrap) in [(false, false), (true, false), (true, true)] {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.virtual_preview = virtual_preview;
+        app.tabs[0].word_wrap = wrap;
+        app.tabs[0].text = "Foo foo".into();
+        app.tabs[0].saved_text = app.tabs[0].text.clone();
+        app.tabs[0].filter_open = true;
+        app.tabs[0].filter_text = "foo".into();
+        app.tabs[0].replace_text = String::new();
+        app.tabs[0].case_sensitive = true;
+        app.tabs[0].tail = true;
+        let output = goto_frame(&ctx, &mut app, vec![]);
+        goto_click(&ctx, &mut app, find_label(&output, "Replace all"));
+        assert_eq!(app.tabs[0].text, "Foo foo");
+        assert!(app.tabs[0].tail);
+        app.tabs[0].tail = false;
+        let output = goto_frame(&ctx, &mut app, vec![]);
+        goto_click(&ctx, &mut app, find_label(&output, "Replace all"));
+        assert_eq!(app.tabs[0].text, "Foo ");
+        goto_frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)]);
+        assert_eq!(app.tabs[0].text, "Foo foo");
+        for (find, replacement) in [("", ""), ("missing", "x"), ("foo", "foo")] {
+            app.tabs[0].filter_text = find.into();
+            app.tabs[0].replace_text = replacement.into();
+            let output = goto_frame(&ctx, &mut app, vec![]);
+            goto_click(&ctx, &mut app, find_label(&output, "Replace all"));
+            assert_eq!(app.tabs[0].text, "Foo foo");
+        }
+        app.focus_editor = true;
+        goto_frame(&ctx, &mut app, vec![]);
+        goto_frame(&ctx, &mut app, vec![key_event(Key::Y, Modifiers::COMMAND)]);
+        assert_eq!(app.tabs[0].text, "Foo ");
+        app.tabs[0].replace_text = "per tab".into();
+        app.new_tab(None, "foo".into(), false, 0);
+        assert_eq!(app.tabs[1].replace_text, "");
+        assert_eq!(app.tabs[0].replace_text, "per tab");
+    }
+}
+
+#[test]
+fn virtual_replace_all_preserves_edit_history_and_replaces_hidden_long_line_text() {
+    for wrap in [false, true] {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.virtual_preview = true;
+        app.tabs[0].word_wrap = wrap;
+        let original = format!("é foo\n{}FOO\n", "x".repeat(10_300));
+        app.tabs[0].text = original.clone().into();
+        app.tabs[0].saved_text = app.tabs[0].text.clone();
+        app.tabs[0].filter_open = true;
+        app.tabs[0].filter_text = "foo".into();
+        app.tabs[0].replace_text = "β\nnew".into();
+        app.apply_search();
+        frame(&ctx, &mut app, vec![], false);
+        frame(&ctx, &mut app, vec![egui::Event::Text("!".into())], false);
+        let edited = format!("!{original}");
+        assert_eq!(app.tabs[0].text, edited);
+        let output = goto_frame(&ctx, &mut app, vec![]);
+        goto_click(&ctx, &mut app, find_label(&output, "Replace all"));
+        let replaced = format!("!é β\nnew\n{}β\nnew\n", "x".repeat(10_300));
+        assert_eq!(app.tabs[0].text, replaced);
+        assert!(app.tabs[0].filter.results.is_empty());
+        assert!(app.tabs[0].search_highlights.lines.iter().all(Vec::is_empty));
+        goto_frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)]);
+        assert_eq!(app.tabs[0].text, edited);
+        assert_eq!(app.tabs[0].filter.results.len(), 2);
+        goto_frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)]);
+        assert_eq!(app.tabs[0].text, original);
+        assert!(!app.tabs[0].dirty);
+        goto_frame(&ctx, &mut app, vec![key_event(Key::Y, Modifiers::COMMAND)]);
+        assert_eq!(app.tabs[0].text, edited);
+        goto_frame(&ctx, &mut app, vec![key_event(Key::Y, Modifiers::COMMAND)]);
+        assert_eq!(app.tabs[0].text, replaced);
+        assert!(app.tabs[0].dirty);
+    }
+}
+
+#[test]
+fn virtual_replace_all_preserves_unicode_cursor_and_restores_selection_on_undo() {
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.tabs[0].text = "Foo foo".into();
-    app.tabs[0].saved_text = app.tabs[0].text.clone();
-    app.tabs[0].filter_open = true;
+    app.virtual_preview = true;
+    app.tabs[0].text = "éfoo\nlast".into();
     app.tabs[0].filter_text = "foo".into();
-    app.tabs[0].replace_text = String::new();
-    app.tabs[0].case_sensitive = true;
-    app.tabs[0].tail = true;
-    let output = goto_frame(&ctx, &mut app, vec![]);
-    goto_click(&ctx, &mut app, find_label(&output, "Replace all"));
-    assert_eq!(app.tabs[0].text, "Foo foo");
-    assert!(app.tabs[0].tail);
-    app.tabs[0].tail = false;
-    let output = goto_frame(&ctx, &mut app, vec![]);
-    goto_click(&ctx, &mut app, find_label(&output, "Replace all"));
-    assert_eq!(app.tabs[0].text, "Foo ");
-    goto_frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)]);
-    assert_eq!(app.tabs[0].text, "Foo foo");
-    app.tabs[0].filter_text.clear();
-    let output = goto_frame(&ctx, &mut app, vec![]);
-    goto_click(&ctx, &mut app, find_label(&output, "Replace all"));
-    app.focus_editor = true;
-    goto_frame(&ctx, &mut app, vec![]);
-    goto_frame(&ctx, &mut app, vec![key_event(Key::Y, Modifiers::COMMAND)]);
-    assert_eq!(app.tabs[0].text, "Foo ");
-    app.tabs[0].replace_text = "per tab".into();
-    app.new_tab(None, "foo".into(), false, 0);
-    assert_eq!(app.tabs[1].replace_text, "");
-    assert_eq!(app.tabs[0].replace_text, "per tab");
+    app.tabs[0].replace_text = "bar".into();
+    frame(&ctx, &mut app, vec![], false);
+    frame(&ctx, &mut app, vec![key_event(Key::ArrowRight, Modifiers::SHIFT)], false);
+    ctx.run_ui(egui::RawInput::default(), |ui| app.replace_all(ui.ctx())).textures_delta.clear();
+    assert_eq!(app.tabs[0].text, "ébar\nlast");
+    frame(&ctx, &mut app, vec![], false);
+    frame(&ctx, &mut app, vec![egui::Event::Text("!".into())], false);
+    assert_eq!(app.tabs[0].text, "é!bar\nlast");
+    frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)], false);
+    frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)], false);
+    assert_eq!(app.tabs[0].text, "éfoo\nlast");
+    let output = frame(&ctx, &mut app, vec![egui::Event::Copy], false);
+    assert!(output.platform_output.commands.iter().any(|command| matches!(
+        command, egui::OutputCommand::CopyText(text) if text == "é"
+    )));
 }
 
 #[test]

@@ -50,6 +50,8 @@ normal editor clears its undo history for tabs changed in the virtual editor;
 the two editors have separate histories. Wrapped Find results in
 the normal editor can still require whole-result layout. Responsive editing,
 wrapping and tailing of 100 MB files are not yet established.
+Replace All scans the whole document and retains the old and new text for
+undo, so it can take time and use substantial memory on large files.
 
 To profile the optional local sample, run
 `cargo test --release --locked profile_large_file_editor -- --ignored --nocapture`.
@@ -209,7 +211,7 @@ Word wrap and hidden-character markers also apply to the filter results.
 File > Find / Replace (F4 or Ctrl+F) also offers Replace all, which uses the
 current Find text and case-sensitivity setting. An empty replacement deletes
 matches; an empty Find text does nothing. Replacements can be undone and are
-disabled while tailing or using the virtual editor. Find and Replace each offer a dropdown of their last
+disabled while tailing. Find and Replace each offer a dropdown of their last
 10 nonempty values, shared across tabs for the current session.
 The Find bar offers five background colors for matching lines, defaulting to Dark Green. Search replaces
 the previous highlights; changing the color updates the current highlights.

@@ -181,7 +181,7 @@ impl App {
 
     pub(crate) fn filter_ui(&mut self, ui: &mut egui::Ui) {
         let mut search = false;
-        let mut replace = false;
+        let mut replace = None;
         let history = &self.filter_history;
         let replace_history = &self.replace_history;
         let tab = &mut self.tabs[self.active];
@@ -253,13 +253,20 @@ impl App {
             if let Some(entry) = history_menu(ui, replace_history, "Replace history") {
                 tab.replace_text = entry;
             }
-            replace = ui.add_enabled(!tab.tail && !self.virtual_preview, egui::Button::new("Replace all")).clicked();
+            let response = ui.add_enabled(!tab.tail, egui::Button::new("Replace all"));
+            if response.clicked() {
+                replace = Some(response.clicked_by(egui::PointerButton::Primary));
+            }
         });
         if search {
             self.apply_search();
         }
-        if replace {
+        if let Some(pointer_click) = replace {
             self.replace_all(ui.ctx());
+            if !pointer_click {
+                // Keep keyboard activation on the button, not in the editor.
+                self.focus_editor = false;
+            }
         }
         ui.separator();
 

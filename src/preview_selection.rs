@@ -590,21 +590,33 @@ fn apply_record(tab: &mut Tab, state: &mut PreviewSelection, record: &EditRecord
     if tab.text.get(record.start..end) != Some(removed.as_str()) {
         return Err("Cannot apply edit history because the document changed.");
     }
-    let old_revision = tab.text.revision();
-    let search_was_current = tab.search_highlights.is_current(old_revision);
-    let old_last = record.start_line + removed.bytes().filter(|byte| *byte == b'\n').count();
-    let inserted_lines = inserted.bytes().filter(|byte| *byte == b'\n').count();
-    tab.text.replace_range(record.start..end, inserted);
-    tab.search_highlights.virtual_edit(
-        &mut tab.text, old_revision, record.start..end, inserted, record.start_line, old_last,
-        &tab.applied.0, tab.applied.1,
-    );
-    if tab.filter.applied.as_ref() == Some(&tab.applied) {
-        if !tab.applied.0.is_empty() && (!search_was_current || tab.filter.needs_rescan) {
+    if record.start == 0 && end == tab.text.len() {
+        tab.text = inserted.clone().into();
+        if tab.search_highlights.active {
+            tab.search_highlights.search(&tab.text, &tab.applied.0, tab.applied.1);
+        }
+        tab.search_highlights.set_revision(tab.text.revision());
+        if tab.filter.applied.as_ref() == Some(&tab.applied) {
             tab.filter = crate::search::FilterState { applied: Some(tab.applied.clone()), ..Default::default() };
             tab.filter.scan(&tab.text, &tab.applied.0, tab.applied.1);
-        } else {
-            tab.filter.virtual_edit(&mut tab.text, record.start_line, old_last, inserted_lines, &tab.applied.0, tab.applied.1);
+        }
+    } else {
+        let old_revision = tab.text.revision();
+        let search_was_current = tab.search_highlights.is_current(old_revision);
+        let old_last = record.start_line + removed.bytes().filter(|byte| *byte == b'\n').count();
+        let inserted_lines = inserted.bytes().filter(|byte| *byte == b'\n').count();
+        tab.text.replace_range(record.start..end, inserted);
+        tab.search_highlights.virtual_edit(
+            &mut tab.text, old_revision, record.start..end, inserted, record.start_line, old_last,
+            &tab.applied.0, tab.applied.1,
+        );
+        if tab.filter.applied.as_ref() == Some(&tab.applied) {
+            if !tab.applied.0.is_empty() && (!search_was_current || tab.filter.needs_rescan) {
+                tab.filter = crate::search::FilterState { applied: Some(tab.applied.clone()), ..Default::default() };
+                tab.filter.scan(&tab.text, &tab.applied.0, tab.applied.1);
+            } else {
+                tab.filter.virtual_edit(&mut tab.text, record.start_line, old_last, inserted_lines, &tab.applied.0, tab.applied.1);
+            }
         }
     }
     tab.highlight = None;
@@ -613,6 +625,40 @@ fn apply_record(tab: &mut Tab, state: &mut PreviewSelection, record: &EditRecord
     state.revision = tab.text.revision();
     state.scroll_to_cursor = true;
     Ok(())
+}
+
+pub(crate) fn replace_document(tab: &mut Tab, text: String) -> Result<(), &'static str> {
+    let mut state = std::mem::take(&mut tab.preview.selection);
+    state.sync_revision(tab.text.revision());
+    let default = Point { line: 0, byte: 0, next_row: true };
+    let before = state.selection.clone().unwrap_or(Selection::Linear { anchor: default, head: default });
+    let head = match &before {
+        Selection::Linear { head, .. } => *head,
+        Selection::Rectangular { head, .. } => head.point,
+        Selection::Carets { points, primary } => points.get(*primary).map_or(default, |caret| caret.point),
+    };
+    let cursor = offset(&mut tab.text, head);
+    let char_index = tab.text[..cursor].chars().count();
+    let byte = byte_at(&text, char_index);
+    let prefix = &text[..byte];
+    let point = Point {
+        line: prefix.bytes().filter(|byte| *byte == b'\n').count(),
+        byte: byte - prefix.rfind('\n').map_or(0, |index| index + 1),
+        next_row: true,
+    };
+    let record = EditRecord {
+        start: 0, start_line: 0, removed: tab.text.to_string(), inserted: text,
+        before, after: Selection::Linear { anchor: point, head: point },
+    };
+    let result = apply_record(tab, &mut state, &record, true);
+    if result.is_ok() {
+        state.undo.push(record);
+        state.redo.clear();
+        tab.col_sel = None;
+        tab.col_drag = false;
+    }
+    tab.preview.selection = state;
+    result
 }
 
 pub(crate) fn apply_edits(
