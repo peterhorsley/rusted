@@ -3806,6 +3806,120 @@ fn viewport_decorations_and_status_follow_deep_wrapped_navigation() {
     }
 }
 
+fn status_frame(ctx: &egui::Context, app: &mut App) -> egui::FullOutput {
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+        ..Default::default()
+    };
+    let mut output = ctx.run_ui(input, |ui| {
+        egui::Panel::bottom("status_test").show(ui, |ui| { app.status_ui(ui); });
+        egui::CentralPanel::default().show(ui, |ui| app.editor_ui(ui));
+    });
+    output.textures_delta.clear();
+    output
+}
+
+#[test]
+fn virtual_status_tracks_logical_caret_position() {
+    for wrap in [false, true] {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.virtual_preview = true;
+        app.tabs[0].word_wrap = wrap;
+        app.tabs[0].text = "é\t😀a\nsecond\nlast".into();
+        find_label(&status_frame(&ctx, &mut app), "Lines: 3    Ln: -    Col: -    First visible: 1");
+        frame(&ctx, &mut app, vec![], false);
+        find_label(&status_frame(&ctx, &mut app), "Lines: 3    Ln: 1    Col: 1    First visible: 1");
+        frame(&ctx, &mut app, vec![key_event(Key::ArrowRight, Modifiers::NONE)], false);
+        frame(&ctx, &mut app, vec![key_event(Key::ArrowRight, Modifiers::NONE)], false);
+        find_label(&status_frame(&ctx, &mut app), "Lines: 3    Ln: 1    Col: 3    First visible: 1");
+        frame(&ctx, &mut app, vec![key_event(Key::ArrowRight, Modifiers::SHIFT)], false);
+        find_label(&status_frame(&ctx, &mut app), "Lines: 3    Ln: 1    Col: 4    First visible: 1");
+        frame(&ctx, &mut app, vec![egui::Event::Text("Ω".into())], false);
+        find_label(&status_frame(&ctx, &mut app), "Lines: 3    Ln: 1    Col: 4    First visible: 1");
+        frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)], false);
+        find_label(&status_frame(&ctx, &mut app), "Lines: 3    Ln: 1    Col: 4    First visible: 1");
+        frame(&ctx, &mut app, vec![key_event(Key::End, Modifiers::COMMAND)], false);
+        find_label(&status_frame(&ctx, &mut app), "Lines: 3    Ln: 3    Col: 5    First visible: 1");
+        let revision = app.tabs[0].text.revision();
+        app.tabs[0].preview.selection.move_to_line(revision, 1);
+        find_label(&status_frame(&ctx, &mut app), "Lines: 3    Ln: 2    Col: 1    First visible: 1");
+        app.tabs[0].text = "replacement".into();
+        find_label(&status_frame(&ctx, &mut app), "Lines: 1    Ln: -    Col: -    First visible: 1");
+    }
+}
+
+#[test]
+fn virtual_status_tracks_primary_rectangular_caret_and_tab() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.virtual_preview = true;
+    app.tabs[0].text = "abcdef\nabcdef".into();
+    let output = frame(&ctx, &mut app, vec![], false);
+    let rows = output.shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Text(row) if row.galley.job.text == "abcdef" => Some(row),
+        _ => None,
+    }).collect::<Vec<_>>();
+    let point = |line: usize, glyph: usize| {
+        let row = &rows[line].galley.rows[0];
+        rows[line].pos + egui::vec2(row.glyphs[glyph].pos.x, row.rect().center().y)
+    };
+    select_virtual_rectangle(&ctx, &mut app, point(1, 4), point(0, 1));
+    find_label(&status_frame(&ctx, &mut app), "Lines: 2    Ln: 1    Col: 2    First visible: 1");
+    frame(&ctx, &mut app, vec![egui::Event::Text("Z".into())], false);
+    find_label(&status_frame(&ctx, &mut app), "Lines: 2    Ln: 1    Col: 3    First visible: 1");
+    app.new_tab(None, "other".into(), false, 0);
+    find_label(&status_frame(&ctx, &mut app), "Lines: 1    Ln: -    Col: -    First visible: 1");
+    frame(&ctx, &mut app, vec![], false);
+    find_label(&status_frame(&ctx, &mut app), "Lines: 1    Ln: 1    Col: 1    First visible: 1");
+    app.active = 0;
+    frame(&ctx, &mut app, vec![], false);
+    find_label(&status_frame(&ctx, &mut app), "Lines: 2    Ln: 1    Col: 3    First visible: 1");
+}
+
+#[test]
+fn virtual_status_counts_full_long_unicode_line() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.virtual_preview = true;
+    app.tabs[0].text = "é".repeat(12_000).into();
+    frame(&ctx, &mut app, vec![], false);
+    frame(&ctx, &mut app, vec![key_event(Key::A, Modifiers::COMMAND)], false);
+    find_label(&status_frame(&ctx, &mut app), "Lines: 1    Ln: 1    Col: 12001    First visible: 1");
+}
+
+#[test]
+fn virtual_status_uses_logical_columns_and_keeps_caret_when_scrolling() {
+    for wrap in [false, true] {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
+        let mut app = test_app();
+        app.virtual_preview = true;
+        app.tabs[0].word_wrap = wrap;
+        app.tabs[0].text = format!("{}\n{}", "a".repeat(200), "other\n".repeat(999)).into();
+        frame(&ctx, &mut app, vec![], false);
+        for _ in 0..120 {
+            frame(&ctx, &mut app, vec![key_event(Key::ArrowRight, Modifiers::NONE)], false);
+        }
+        let first = app.tabs[0].preview.anchor + 1;
+        find_label(&status_frame(&ctx, &mut app), &format!("Lines: 1001    Ln: 1    Col: 121    First visible: {first}"));
+        frame(&ctx, &mut app, vec![
+            egui::Event::PointerMoved(egui::pos2(300.0, 200.0)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -1800.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: Modifiers::NONE,
+            },
+        ], false);
+        for _ in 0..5 { frame(&ctx, &mut app, vec![], false); }
+        let first = app.tabs[0].preview.anchor + 1;
+        assert!(first > 1, "wrap={wrap}");
+        find_label(&status_frame(&ctx, &mut app), &format!("Lines: 1001    Ln: 1    Col: 121    First visible: {first}"));
+    }
+}
+
 #[test]
 fn viewport_gutter_tracks_mouse_wheel_scroll() {
     let ctx = egui::Context::default();

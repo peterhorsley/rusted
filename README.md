@@ -18,6 +18,9 @@ the whole document, and Ctrl+C or Edit > Copy copies it. Ctrl+Left/Right moves
 by words, Ctrl+Up/Down moves to the document start/end, and Shift extends the
 selection with these shortcuts. Ctrl+Backspace/Delete deletes by word.
 Double-click selects a word and triple-click selects the logical line.
+The status bar shows the first visible line and the primary caret's logical
+line and column (both one-based). Columns count Unicode characters; a tab
+counts as one character, and virtual space beyond a line is not counted.
 Rectangular selection uses visual rows when wrapped and can take time to copy
 across many lines.
 Find results can be searched and opened, and tailing still reads the original

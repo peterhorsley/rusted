@@ -50,6 +50,7 @@ pub(crate) struct PreviewSelection {
     ime_preedit: Option<String>,
     scroll_to_cursor: bool,
     last_interaction_time: f64,
+    caret_column: Option<(u64, Point, usize)>,
 }
 
 struct EditRecord {
@@ -99,6 +100,29 @@ impl PreviewSelection {
 
     pub(crate) fn has_cursor(&self) -> bool {
         self.selection.is_some()
+    }
+
+    pub(crate) fn caret_position(&mut self, doc: &mut DocumentText) -> Option<(usize, usize)> {
+        let revision = doc.revision();
+        if self.revision != revision {
+            return None;
+        }
+        let point = match self.selection.as_ref()? {
+            Selection::Linear { head, .. } => *head,
+            Selection::Rectangular { head, .. } => head.point,
+            Selection::Carets { points, primary } => points.get(*primary).expect("primary caret exists").point,
+        };
+        let column = match self.caret_column {
+            Some((cached_revision, cached_point, column)) if cached_revision == revision && cached_point == point => column,
+            _ => {
+                let range = doc.line_range(point.line).expect("caret line exists");
+                let text = &doc[range.start..range.start + point.byte];
+                let column = if text.is_ascii() { text.len() } else { text.chars().count() } + 1;
+                self.caret_column = Some((revision, point, column));
+                column
+            }
+        };
+        Some((point.line + 1, column))
     }
 
     pub(crate) fn move_to_line(&mut self, revision: u64, line: usize) {

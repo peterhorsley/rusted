@@ -397,19 +397,7 @@ impl eframe::App for App {
         egui::Panel::top("menu").show(root, |ui| self.menu_bar(ui));
         egui::Panel::top("tabs").show(root, |ui| self.tab_bar(ui));
         egui::Panel::top("view_toolbar").show(root, |ui| self.view_toolbar(ui));
-        egui::Panel::bottom("status").show(root, |ui| {
-            ui.horizontal(|ui| {
-                let (total, l, c) = self.status;
-                if self.virtual_preview {
-                    ui.label(format!("Lines: {total}    First visible: {l}"));
-                } else {
-                    ui.label(format!("Lines: {total}    Ln: {l}    Col: {c}"));
-                }
-                if let Some(m) = &self.message {
-                    ui.colored_label(Color32::LIGHT_RED, m);
-                }
-            });
-        });
+        let shown_status = egui::Panel::bottom("status").show(root, |ui| self.status_ui(ui)).inner;
         if self.tabs[self.active].goto_open && self.browser.is_none() {
             egui::Panel::bottom(("goto", self.tabs[self.active].id)).show(root, |ui| self.goto_ui(ui));
         }
@@ -427,11 +415,41 @@ impl eframe::App for App {
                 self.editor_ui(ui);
             }
         });
+        if self.virtual_preview && self.browser.is_none() && Some(self.virtual_status()) != shown_status {
+            root.ctx().request_repaint();
+        }
         self.about_ui(root.ctx());
     }
 }
 
 impl App {
+    fn virtual_status(&mut self) -> (usize, usize, Option<(usize, usize)>) {
+        let tab = &mut self.tabs[self.active];
+        let total = tab.text.line_count();
+        let first = tab.preview.anchor.min(total - 1) + 1;
+        let caret = tab.preview.selection.caret_position(&mut tab.text);
+        (total, first, caret)
+    }
+
+    pub(crate) fn status_ui(&mut self, ui: &mut egui::Ui) -> Option<(usize, usize, Option<(usize, usize)>)> {
+        let virtual_status = if self.virtual_preview { Some(self.virtual_status()) } else { None };
+        ui.horizontal(|ui| {
+            let (total, l, c) = self.status;
+            if let Some((total, l, caret)) = virtual_status {
+                let (line, column) = caret.map_or(("-".to_owned(), "-".to_owned()), |(line, column)| {
+                    (line.to_string(), column.to_string())
+                });
+                ui.label(format!("Lines: {total}    Ln: {line}    Col: {column}    First visible: {l}"));
+            } else {
+                ui.label(format!("Lines: {total}    Ln: {l}    Col: {c}"));
+            }
+            if let Some(m) = &self.message {
+                ui.colored_label(Color32::LIGHT_RED, m);
+            }
+        });
+        virtual_status
+    }
+
     #[cfg(windows)]
     pub(crate) fn handle_launches(&mut self) {
         while let Some(result) = self.launches.as_ref().and_then(|receiver| receiver.try_recv().ok()) {
