@@ -432,7 +432,7 @@ impl App {
                 for (label, shortcut, enabled, command) in [
                     ("Undo", "Ctrl+Z", editable && can_undo, EditAction::Undo),
                     ("Redo", "Ctrl+Y", editable && can_redo, EditAction::Redo),
-                    ("Cut", "Ctrl+X", editable && selected && (!self.virtual_preview || self.tabs[self.active].preview.selection.has_linear_selection()), EditAction::Cut),
+                    ("Cut", "Ctrl+X", editable && selected, EditAction::Cut),
                     ("Copy", "Ctrl+C", self.browser.is_none() && selected, EditAction::Copy),
                     ("Paste", "Ctrl+V", editable && matches!(self.clipboard_status, Ok(true)), EditAction::Paste),
                 ] {

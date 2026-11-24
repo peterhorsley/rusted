@@ -53,7 +53,7 @@ impl App {
         ui.label(if self.tabs[self.active].tail {
             "Virtual editor: tailing is read-only."
         } else {
-            "Virtual editor: rectangular selection is copy-only."
+            "Virtual editor."
         });
         if self.tabs[self.active].text.has_truncated_preview_lines() {
             ui.colored_label(

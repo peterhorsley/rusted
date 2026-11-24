@@ -19,10 +19,17 @@ struct RectPoint {
     marker_row: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Selection {
     Linear { anchor: Point, head: Point },
     Rectangular { anchor: RectPoint, head: RectPoint },
+    Carets { points: Vec<ColumnCaret>, primary: usize },
+}
+
+#[derive(Clone, Copy)]
+struct ColumnCaret {
+    point: Point,
+    padding: usize,
 }
 
 #[derive(Default)]
@@ -36,6 +43,7 @@ pub(crate) struct PreviewSelection {
     redo: Vec<EditRecord>,
     ime_preedit: Option<String>,
     scroll_to_cursor: bool,
+    last_interaction_time: f64,
 }
 
 struct EditRecord {
@@ -49,6 +57,7 @@ struct EditRecord {
 
 pub(crate) enum InputAction {
     Insert(String),
+    Paste(String),
     Backspace,
     Delete,
     Cut,
@@ -65,13 +74,9 @@ impl PreviewSelection {
         match &self.selection {
             Some(Selection::Linear { anchor, head }) => (anchor.line, anchor.byte) != (head.line, head.byte),
             Some(Selection::Rectangular { anchor, head }) => anchor.x != head.x,
+            Some(Selection::Carets { .. }) => false,
             None => false,
         }
-    }
-
-    pub(crate) fn has_linear_selection(&self) -> bool {
-        matches!(&self.selection, Some(Selection::Linear { anchor, head })
-            if (anchor.line, anchor.byte) != (head.line, head.byte))
     }
 
     pub(crate) fn request_copy(&mut self) {
@@ -277,6 +282,10 @@ fn move_selection(
     let (anchor, head) = match &state.selection {
         Some(Selection::Linear { anchor, head }) => (*anchor, *head),
         Some(Selection::Rectangular { head, .. }) => (head.point, head.point),
+        Some(Selection::Carets { points, primary }) => {
+            let point = points.get(*primary)?.point;
+            (point, point)
+        }
         None => { let point = fallback?; (point, point) }
     };
     let collapse = !extend && (anchor.line, anchor.byte) != (head.line, head.byte)
@@ -386,6 +395,7 @@ fn copy_selection(ui: &egui::Ui, doc: &mut DocumentText, selection: &Selection, 
             }
             output
         }
+        Selection::Carets { .. } => String::new(),
     }
 }
 
@@ -398,11 +408,183 @@ fn offset(doc: &mut DocumentText, point: Point) -> usize {
     line.start + point.byte.min(line.len())
 }
 
+struct ColumnTarget {
+    range: std::ops::Range<usize>,
+    padding: usize,
+    line_start: usize,
+    line_end: usize,
+    visible_end: usize,
+    truncated: bool,
+}
+
+fn column_targets(
+    ui: &egui::Ui, tab: &mut Tab, selection: &Selection, font: &FontId, width: f32, hidden: bool, light: bool,
+) -> Vec<ColumnTarget> {
+    match selection {
+        Selection::Carets { points, .. } => points.iter().map(|caret| {
+            let range = tab.text.line_range(caret.point.line).expect("caret line exists");
+            let (visible, truncated) = tab.text.preview_lines_from(caret.point.line)
+                .expect("caret line exists").next().expect("caret line exists");
+            let at = range.start + caret.point.byte;
+            ColumnTarget {
+                range: at..at, padding: caret.padding, line_start: range.start, line_end: range.end,
+                visible_end: range.start + visible.len(), truncated,
+            }
+        }).collect(),
+        Selection::Rectangular { anchor, head } => {
+            let highlights = PreviewHighlights::new(
+                &tab.search_highlights, tab.text.revision(), tab.highlight, tab.highlight_color, light,
+            );
+            let a = (anchor.point.line, endpoint_row(ui, &mut tab.text, *anchor, font, width, hidden, &highlights));
+            let b = (head.point.line, endpoint_row(ui, &mut tab.text, *head, font, width, hidden, &highlights));
+            let (first, last) = (a.min(b), a.max(b));
+            let (left, right) = (anchor.x.min(head.x), anchor.x.max(head.x));
+            let space = ui.fonts_mut(|fonts| fonts.glyph_width(font, ' '));
+            let marker_width = ui.fonts_mut(|fonts| fonts.glyph_width(font, '¶'));
+            let total = tab.text.line_count();
+            let mut targets = Vec::new();
+            for line in first.0..=last.0 {
+                let range = tab.text.line_range(line).expect("selection line exists");
+                let (text, truncated) = tab.text.preview_lines_from(line)
+                    .expect("selection line exists").next().expect("selection line exists");
+                let galley = highlights.layout(ui, line, text, truncated, font, width);
+                let mut start_char = 0;
+                for (row_index, row) in galley.rows.iter().enumerate() {
+                    if (line, row_index) >= first && (line, row_index) <= last {
+                        let start = byte_at(text, start_char + usize::from(row.char_at(left - row.pos.x)));
+                        let end = byte_at(text, start_char + usize::from(row.char_at(right - row.pos.x)));
+                        let padding = ((left - row.pos.x - row.size.x).max(0.0) / space).round() as usize;
+                        targets.push(ColumnTarget {
+                            range: range.start + start..range.start + end, padding,
+                            line_start: range.start, line_end: range.end,
+                            visible_end: range.start + text.len(), truncated,
+                        });
+                    }
+                    start_char += usize::from(row.char_count_excluding_newline());
+                }
+                let marker = hidden && !truncated && line + 1 < total && width.is_finite()
+                    && crate::virtual_preview::newline_wraps(&galley, width, marker_width);
+                if marker && (line, galley.rows.len()) >= first && (line, galley.rows.len()) <= last {
+                    targets.push(ColumnTarget {
+                        range: range.end..range.end, padding: (left / space).round() as usize,
+                        line_start: range.start, line_end: range.end,
+                        visible_end: range.end, truncated: false,
+                    });
+                }
+            }
+            targets
+        }
+        Selection::Linear { .. } => unreachable!(),
+    }
+}
+
+fn apply_column_edit(
+    ui: &egui::Ui, tab: &mut Tab, state: &mut PreviewSelection, selection: Selection, action: InputAction,
+    font: &FontId, width: f32, hidden: bool, light: bool,
+) -> Result<bool, String> {
+    let selected = matches!(&selection, Selection::Rectangular { anchor, head } if anchor.x != head.x);
+    let mut targets = column_targets(ui, tab, &selection, font, width, hidden, light);
+    let primary = match &selection {
+        Selection::Rectangular { anchor, head } if (head.point.line, head.point.byte) < (anchor.point.line, anchor.point.byte) => 0,
+        Selection::Rectangular { .. } => targets.len().saturating_sub(1),
+        Selection::Carets { primary, .. } => *primary,
+        Selection::Linear { .. } => unreachable!(),
+    };
+    let cut = matches!(&action, InputAction::Cut);
+    if cut && !selected {
+        return Ok(false);
+    }
+    let (texts, backspace, delete) = match action {
+        InputAction::Insert(text) => (vec![text; targets.len()], false, false),
+        InputAction::Paste(text) => {
+            let lines = text.split('\n').collect::<Vec<_>>();
+            if lines.len() > 1 && lines.len() != targets.len() {
+                return Err(format!("Rectangular paste has {} lines, but the selection has {} rows.", lines.len(), targets.len()));
+            }
+            let texts = if lines.len() == 1 { vec![lines[0].to_owned(); targets.len()] }
+                else { lines.into_iter().map(str::to_owned).collect() };
+            (texts, false, false)
+        }
+        InputAction::Backspace => (vec![String::new(); targets.len()], true, false),
+        InputAction::Delete | InputAction::Cut => (vec![String::new(); targets.len()], false, true),
+        InputAction::DeleteSurrounding(..) => return Err("IME surrounding deletion is not supported with column carets.".to_owned()),
+        _ => unreachable!(),
+    };
+    for (target, text) in targets.iter_mut().zip(&texts) {
+        if !selected && target.range.is_empty() {
+            if backspace && target.padding > 0 {
+                target.padding -= 1;
+            } else if backspace && target.range.start > target.line_start {
+                let ch = tab.text[target.line_start..target.range.start].chars().next_back().expect("previous character exists");
+                target.range.start -= ch.len_utf8();
+            } else if delete && target.padding == 0 && target.range.end < target.line_end {
+                let ch = tab.text[target.range.end..target.line_end].chars().next().expect("next character exists");
+                target.range.end += ch.len_utf8();
+            }
+        }
+        if target.truncated && (target.range.end > target.visible_end
+            || (!text.is_empty() && target.range.start >= target.visible_end))
+        {
+            return Err("Cannot edit beyond the visible long-line preview.".to_owned());
+        }
+    }
+    if targets.windows(2).any(|pair| pair[0].range.end > pair[1].range.start
+        || (pair[0].range.start == pair[1].range.start && pair[0].range.is_empty() && pair[1].range.is_empty()))
+    {
+        return Err("Rectangular carets overlap; adjust the selection before editing.".to_owned());
+    }
+    if cut {
+        let highlights = PreviewHighlights::new(
+            &tab.search_highlights, tab.text.revision(), tab.highlight, tab.highlight_color, light,
+        );
+        ui.ctx().copy_text(copy_selection(ui, &mut tab.text, &selection, font, width, hidden, &highlights));
+    }
+    let Some(first) = targets.first() else { return Ok(false) };
+    let start = first.range.start;
+    let end = targets.last().expect("targets exist").range.end;
+    let start_line = tab.text.line_at_byte(start).expect("target is a valid boundary").0;
+    let mut inserted = String::new();
+    let mut positions = Vec::with_capacity(targets.len());
+    let mut previous = start;
+    for (target, text) in targets.iter().zip(&texts) {
+        inserted.push_str(&tab.text[previous..target.range.start]);
+        if !text.is_empty() {
+            inserted.extend(std::iter::repeat_n(' ', target.padding));
+            inserted.push_str(text);
+        }
+        positions.push((start + inserted.len(), if text.is_empty() { target.padding } else { 0 }));
+        previous = target.range.end;
+    }
+    inserted.push_str(&tab.text[previous..end]);
+    let removed = tab.text[start..end].to_owned();
+    let changed = inserted != removed;
+    let mut record = EditRecord {
+        start, start_line, removed, inserted, before: selection,
+        after: Selection::Carets { points: Vec::new(), primary: 0 },
+    };
+    if changed {
+        apply_record(tab, state, &record, true).map_err(str::to_owned)?;
+    }
+    let carets = positions.into_iter().map(|(byte, padding)| {
+        let (line, byte) = tab.text.line_at_byte(byte).expect("edited caret is a valid boundary");
+        ColumnCaret { point: Point { line, byte, next_row: true }, padding }
+    }).collect();
+    record.after = Selection::Carets { points: carets, primary };
+    state.selection = Some(record.after.clone());
+    state.scroll_to_cursor = true;
+    if changed {
+        state.undo.push(record);
+        state.redo.clear();
+    }
+    ui.ctx().request_repaint();
+    Ok(true)
+}
+
 fn apply_record(tab: &mut Tab, state: &mut PreviewSelection, record: &EditRecord, forward: bool) -> Result<(), &'static str> {
     let (removed, inserted, selection) = if forward {
-        (&record.removed, &record.inserted, record.after)
+        (&record.removed, &record.inserted, &record.after)
     } else {
-        (&record.inserted, &record.removed, record.before)
+        (&record.inserted, &record.removed, &record.before)
     };
     let end = record.start.checked_add(removed.len()).ok_or("Cannot apply edit history: invalid range.")?;
     if tab.text.get(record.start..end) != Some(removed.as_str()) {
@@ -427,7 +609,7 @@ fn apply_record(tab: &mut Tab, state: &mut PreviewSelection, record: &EditRecord
     }
     tab.highlight = None;
     tab.dirty = tab.text != tab.saved_text;
-    state.selection = Some(selection);
+    state.selection = Some(selection.clone());
     state.revision = tab.text.revision();
     state.scroll_to_cursor = true;
     Ok(())
@@ -491,9 +673,12 @@ pub(crate) fn apply_edits(
             }
             action => {
                 let cut = matches!(&action, InputAction::Cut);
-                let Some(selection) = state.selection else { continue };
+                let Some(selection) = state.selection.clone() else { continue };
                 let Selection::Linear { anchor, head } = selection else {
-                    *message = Some("Rectangular editing is not available yet; use a linear selection.".to_owned());
+                    match apply_column_edit(ui, tab, &mut state, selection, action, font, width, hidden, light) {
+                        Ok(changed) => follow_cursor |= changed,
+                        Err(error) => *message = Some(error),
+                    }
                     continue;
                 };
                 let (mut first, mut last) = ordered(anchor, head);
@@ -517,7 +702,7 @@ pub(crate) fn apply_edits(
                 }
                 let mut inserted = String::new();
                 match action {
-                    InputAction::Insert(text) => inserted = text,
+                    InputAction::Insert(text) | InputAction::Paste(text) => inserted = text,
                     InputAction::Cut if selected => {}
                     InputAction::Backspace if !selected => first = move_horizontal(&mut tab.text, head, false),
                     InputAction::Delete if !selected => last = move_horizontal(&mut tab.text, head, true),
@@ -580,8 +765,9 @@ pub(crate) fn apply_edits(
     }
     let line = if follow_cursor {
         ui.ctx().request_repaint();
-        match state.selection {
+        match &state.selection {
             Some(Selection::Linear { head, .. }) => Some(head.line),
+            Some(Selection::Carets { points, primary }) => points.get(*primary).map(|caret| caret.point.line),
             _ => None,
         }
     } else {
@@ -597,7 +783,8 @@ pub(crate) fn show(
     focus_id: egui::Id, focus: bool, hidden: bool, editable: bool, highlights: &PreviewHighlights<'_>,
 ) -> (Option<usize>, Vec<InputAction>) {
     state.sync_revision(doc.revision());
-    let response = ui.interact(clip, focus_id, egui::Sense::click_and_drag());
+    let response = ui.interact(clip, focus_id, egui::Sense::click_and_drag())
+        .on_hover_cursor(egui::CursorIcon::Text);
     let (pressed, down, pos, modifiers) = ui.input(|input| (
         input.pointer.primary_pressed(), input.pointer.primary_down(), input.pointer.latest_pos(), input.modifiers,
     ));
@@ -628,6 +815,7 @@ pub(crate) fn show(
                 match &mut state.selection {
                     Some(Selection::Linear { head, .. }) => *head = point.point,
                     Some(Selection::Rectangular { head, .. }) => *head = point,
+                    Some(Selection::Carets { .. }) => {}
                     None => {}
                 }
             }
@@ -704,7 +892,7 @@ pub(crate) fn show(
                 }
                 egui::Event::Text(_) if composing => {}
                 egui::Event::Paste(text) if !text.is_empty() => {
-                    actions.push(InputAction::Insert(text.replace("\r\n", "\n")));
+                    actions.push(InputAction::Paste(text.replace("\r\n", "\n")));
                 }
                 egui::Event::Cut => actions.push(InputAction::Cut),
                 egui::Event::Copy => actions.push(InputAction::Copy),
@@ -750,6 +938,9 @@ pub(crate) fn show(
         }));
     }
 
+    if focused && (focus || (pressed && response.is_pointer_button_down_on()) || !actions.is_empty()) {
+        state.last_interaction_time = ui.input(|input| input.time);
+    }
     let rect_bounds = match &state.selection {
         Some(Selection::Rectangular { anchor, head }) => {
             let a = (anchor.point.line, endpoint_row(ui, doc, *anchor, font, width, hidden, highlights));
@@ -784,10 +975,20 @@ pub(crate) fn show(
             }
             if let Some((first, last, left, right)) = rect_bounds {
                 if (line.line, row_index) >= first && (line.line, row_index) <= last {
-                    painter.rect_filled(egui::Rect::from_min_max(
-                        egui::pos2(line.pos.x + left, y),
-                        egui::pos2(line.pos.x + right.max(left + 1.0), y + row.rect().height()),
-                    ), 0.0, fill);
+                    if left == right && focused && editable && ui.input(|input| input.focused) {
+                        let rect = egui::Rect::from_min_max(
+                            egui::pos2(line.pos.x + left, y),
+                            egui::pos2(line.pos.x + left, y + row.rect().height()),
+                        );
+                        egui::text_selection::visuals::paint_text_cursor(
+                            ui, &painter, rect, ui.input(|input| input.time) - state.last_interaction_time,
+                        );
+                    } else {
+                        painter.rect_filled(egui::Rect::from_min_max(
+                            egui::pos2(line.pos.x + left, y),
+                            egui::pos2(line.pos.x + right.max(left + 1.0), y + row.rect().height()),
+                        ), 0.0, fill);
+                    }
                 }
             }
             row_start += count;
@@ -796,10 +997,19 @@ pub(crate) fn show(
             if let Some((first, last, left, right)) = rect_bounds {
                 if (line.line, line.galley.rows.len()) >= first && (line.line, line.galley.rows.len()) <= last {
                     let y = line.pos.y + line.galley.size().y;
-                    painter.rect_filled(egui::Rect::from_min_max(
-                        egui::pos2(line.pos.x + left, y),
-                        egui::pos2(line.pos.x + right.max(left + 1.0), y + line.galley.rows[0].rect().height()),
-                    ), 0.0, fill);
+                    let bottom = y + line.galley.rows[0].rect().height();
+                    if left == right && focused && editable && ui.input(|input| input.focused) {
+                        egui::text_selection::visuals::paint_text_cursor(
+                            ui, &painter, egui::Rect::from_min_max(
+                                egui::pos2(line.pos.x + left, y), egui::pos2(line.pos.x + left, bottom),
+                            ), ui.input(|input| input.time) - state.last_interaction_time,
+                        );
+                    } else {
+                        painter.rect_filled(egui::Rect::from_min_max(
+                            egui::pos2(line.pos.x + left, y),
+                            egui::pos2(line.pos.x + right.max(left + 1.0), bottom),
+                        ), 0.0, fill);
+                    }
                 }
             }
         }
@@ -807,7 +1017,11 @@ pub(crate) fn show(
             if let Some(Selection::Linear { head, .. }) = &state.selection {
                 if head.line == line.line && head.byte <= line.text_len {
                     let rect = line.galley.pos_from_cursor(cursor(*head, text)).translate(line.pos.to_vec2());
-                    painter.line_segment([rect.left_top(), rect.left_bottom()], egui::Stroke::new(1.0, ui.visuals().text_color()));
+                    if ui.input(|input| input.focused) {
+                        egui::text_selection::visuals::paint_text_cursor(
+                            ui, &painter, rect, ui.input(|input| input.time) - state.last_interaction_time,
+                        );
+                    }
                     if editable {
                         let transform = ui.ctx().layer_transform_to_global(ui.layer_id()).unwrap_or_default();
                         ui.output_mut(|output| output.ime = Some(egui::output::IMEOutput {
@@ -821,20 +1035,74 @@ pub(crate) fn show(
                     }
                 }
             }
+            if let Some(Selection::Carets { points, primary }) = &state.selection {
+                let first = points.partition_point(|caret| caret.point.line < line.line);
+                let last = points.partition_point(|caret| caret.point.line <= line.line);
+                let space = ui.fonts_mut(|fonts| fonts.glyph_width(font, ' '));
+                for (index, caret) in points[first..last].iter().enumerate() {
+                    if caret.point.byte > line.text_len { continue; }
+                    let rect = line.galley.pos_from_cursor(cursor(caret.point, text))
+                        .translate(line.pos.to_vec2() + egui::vec2(space * caret.padding as f32, 0.0));
+                    if editable && ui.input(|input| input.focused) {
+                        egui::text_selection::visuals::paint_text_cursor(
+                            ui, &painter, rect, ui.input(|input| input.time) - state.last_interaction_time,
+                        );
+                    }
+                    if editable && first + index == *primary {
+                        let transform = ui.ctx().layer_transform_to_global(ui.layer_id()).unwrap_or_default();
+                        ui.output_mut(|output| output.ime = Some(egui::output::IMEOutput {
+                            purpose: egui::IMEPurpose::Normal, rect: transform * clip,
+                            cursor_rect: transform * rect, should_interrupt_composition: false,
+                        }));
+                        if state.scroll_to_cursor {
+                            if !clip.contains_rect(rect) { ui.scroll_to_rect(rect, None); }
+                            state.scroll_to_cursor = false;
+                        }
+                    }
+                }
+            }
+            if editable {
+                if let Some(Selection::Rectangular { head, .. }) = &state.selection {
+                    if head.point.line == line.line && head.point.byte <= line.text_len {
+                        let rect = line.galley.pos_from_cursor(cursor(head.point, text))
+                            .translate(line.pos.to_vec2());
+                        let transform = ui.ctx().layer_transform_to_global(ui.layer_id()).unwrap_or_default();
+                        ui.output_mut(|output| output.ime = Some(egui::output::IMEOutput {
+                            purpose: egui::IMEPurpose::Normal, rect: transform * clip,
+                            cursor_rect: transform * rect, should_interrupt_composition: false,
+                        }));
+                    }
+                }
+            }
         }
     }
     (scroll_to, actions)
 }
 
 pub(crate) fn paint_ime(ui: &egui::Ui, state: &PreviewSelection, lines: &[DisplayedLine], clip: egui::Rect, font: &FontId) {
-    let (Some(preedit), Some(Selection::Linear { head, .. })) = (&state.ime_preedit, state.selection) else { return };
-    if let Some(line) = lines.iter().find(|line| line.line == head.line && head.byte <= line.text_len) {
-        let text = &line.galley.job.text[..line.text_len];
-        let rect = line.galley.pos_from_cursor(cursor(head, text)).translate(line.pos.to_vec2());
-        let painter = ui.painter().with_clip_rect(clip);
-        let galley = ui.fonts_mut(|fonts| fonts.layout_no_wrap(preedit.clone(), font.clone(), ui.visuals().text_color()));
-        painter.rect_filled(egui::Rect::from_min_size(rect.left_top(), galley.size()), 0.0, ui.visuals().extreme_bg_color);
-        painter.galley(rect.left_top(), galley, ui.visuals().text_color());
+    let Some(preedit) = &state.ime_preedit else { return };
+    let painter = ui.painter().with_clip_rect(clip);
+    let galley = ui.fonts_mut(|fonts| fonts.layout_no_wrap(preedit.clone(), font.clone(), ui.visuals().text_color()));
+    let space = ui.fonts_mut(|fonts| fonts.glyph_width(font, ' '));
+    for line in lines {
+        let points: Vec<_> = match &state.selection {
+            Some(Selection::Linear { head, .. }) if head.line == line.line => vec![(*head, 0)],
+            Some(Selection::Rectangular { head, .. }) if head.point.line == line.line => vec![(head.point, 0)],
+            Some(Selection::Carets { points, .. }) => {
+                let first = points.partition_point(|caret| caret.point.line < line.line);
+                let last = points.partition_point(|caret| caret.point.line <= line.line);
+                points[first..last].iter().map(|caret| (caret.point, caret.padding)).collect()
+            }
+            _ => Vec::new(),
+        };
+        for (point, padding) in points {
+            if point.byte > line.text_len { continue; }
+            let text = &line.galley.job.text[..line.text_len];
+            let rect = line.galley.pos_from_cursor(cursor(point, text))
+                .translate(line.pos.to_vec2() + egui::vec2(space * padding as f32, 0.0));
+            painter.rect_filled(egui::Rect::from_min_size(rect.left_top(), galley.size()), 0.0, ui.visuals().extreme_bg_color);
+            painter.galley(rect.left_top(), galley.clone(), ui.visuals().text_color());
+        }
     }
 }
 

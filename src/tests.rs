@@ -595,28 +595,476 @@ fn virtual_editing_ime_commit_does_not_duplicate_composition_keys() {
     assert_eq!(app.tabs[0].text, "éabc");
 }
 
-#[test]
-fn virtual_editing_rectangular_selection_is_not_mutated() {
-    let ctx = egui::Context::default();
-    let mut app = test_app();
-    app.virtual_preview = true;
-    let output = frame(&ctx, &mut app, vec![], false);
-    let row = output.shapes.iter().find_map(|shape| match &shape.shape {
-        egui::Shape::Text(row) if row.galley.job.text == "abcdefghij" => Some(row),
-        _ => None,
-    }).unwrap();
-    let start = row.pos + egui::vec2(row.galley.rows[0].glyphs[1].pos.x, row.galley.rows[0].rect().center().y);
-    let end = start + egui::vec2(25.0, row.galley.rows[0].rect().height());
+fn select_virtual_rectangle(ctx: &egui::Context, app: &mut App, start: egui::Pos2, end: egui::Pos2) {
     let button = |pos, pressed| egui::Event::PointerButton {
         pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::ALT,
     };
-    frame(&ctx, &mut app, vec![egui::Event::PointerMoved(start), button(start, true)], true);
-    frame(&ctx, &mut app, vec![egui::Event::PointerMoved(end)], true);
-    frame(&ctx, &mut app, vec![button(end, false)], true);
-    let original = app.tabs[0].text.to_string();
-    frame(&ctx, &mut app, vec![egui::Event::Text("x".into())], false);
+    frame(ctx, app, vec![egui::Event::PointerMoved(start), button(start, true)], true);
+    frame(ctx, app, vec![egui::Event::PointerMoved(end)], true);
+    frame(ctx, app, vec![button(end, false)], true);
+}
+
+#[test]
+fn virtual_editing_rectangle_pads_short_lines_and_retains_carets() {
+    for (wrap, hidden) in [(false, false), (true, false), (false, true), (true, true)] {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.virtual_preview = true;
+        app.tabs[0].word_wrap = wrap;
+        app.tabs[0].hidden_chars = hidden;
+        app.tabs[0].text = "abcdef\nx\nabcdef".into();
+        app.tabs[0].saved_text = app.tabs[0].text.to_string();
+        app.tabs[0].filter_open = true;
+        app.tabs[0].filter_text = "def".into();
+        app.apply_search();
+        let output = frame(&ctx, &mut app, vec![], false);
+        let rows = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(row) if row.galley.job.text == "abcdef" => Some(row),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let point = |line: usize, glyph: usize| {
+            let row = &rows[line].galley.rows[0];
+            rows[line].pos + egui::vec2(row.glyphs[glyph].pos.x, row.rect().center().y)
+        };
+        select_virtual_rectangle(&ctx, &mut app, point(0, 3), point(1, 5));
+        frame(&ctx, &mut app, vec![egui::Event::Text("Z".into())], false);
+        assert_eq!(app.tabs[0].text, "abcZf\nx  Z\nabcZf", "wrap={wrap} hidden={hidden}");
+        assert!(app.tabs[0].filter.results.is_empty());
+        let output = frame(&ctx, &mut app, vec![], false);
+        let color = ctx.style_of(ctx.theme()).visuals.text_cursor.stroke.color;
+        assert_eq!(output.shapes.iter().filter(|shape| matches!(
+            &shape.shape, egui::Shape::LineSegment { stroke, .. } if stroke.color == color
+        )).count(), 3, "column carets must be visible");
+        assert!(output.platform_output.ime.is_some(), "column editing must expose an IME cursor");
+        frame(&ctx, &mut app, vec![egui::Event::Text("Q".into())], false);
+        assert_eq!(app.tabs[0].text, "abcZQf\nx  ZQ\nabcZQf");
+        frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)], false);
+        assert_eq!(app.tabs[0].text, "abcZf\nx  Z\nabcZf");
+        frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)], false);
+        assert_eq!(app.tabs[0].text, "abcdef\nx\nabcdef");
+        assert!(!app.tabs[0].dirty);
+        assert_eq!(app.tabs[0].filter.results.len(), 2);
+        frame(&ctx, &mut app, vec![key_event(Key::Y, Modifiers::COMMAND)], false);
+        assert_eq!(app.tabs[0].text, "abcZf\nx  Z\nabcZf");
+    }
+}
+
+#[test]
+fn virtual_editing_rectangle_multiline_paste_is_atomic() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.virtual_preview = true;
+    app.tabs[0].text = "abcdef\nabcdef\nabcdef".into();
+    let output = frame(&ctx, &mut app, vec![], false);
+    let rows = output.shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Text(row) if row.galley.job.text == "abcdef" => Some(row),
+        _ => None,
+    }).collect::<Vec<_>>();
+    let point = |line: usize, glyph: usize| {
+        let row = &rows[line].galley.rows[0];
+        rows[line].pos + egui::vec2(row.glyphs[glyph].pos.x, row.rect().center().y)
+    };
+    select_virtual_rectangle(&ctx, &mut app, point(0, 1), point(2, 4));
+    frame(&ctx, &mut app, vec![egui::Event::Paste("one\ntwo".into())], false);
+    assert_eq!(app.tabs[0].text, "abcdef\nabcdef\nabcdef");
+    assert!(app.message.as_deref().is_some_and(|message| message.contains("2 lines")));
+    frame(&ctx, &mut app, vec![egui::Event::Paste("1\r\n2\r\n3".into())], false);
+    assert_eq!(app.tabs[0].text, "a1ef\na2ef\na3ef");
+    frame(&ctx, &mut app, vec![egui::Event::Text("!".into())], false);
+    assert_eq!(app.tabs[0].text, "a1!ef\na2!ef\na3!ef");
+    frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)], false);
+    frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)], false);
+    assert_eq!(app.tabs[0].text, "abcdef\nabcdef\nabcdef");
+}
+
+#[test]
+fn virtual_editing_rectangle_cut_and_repeated_delete() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.virtual_preview = true;
+    app.tabs[0].text = "abcdef\nabcdef".into();
+    let output = frame(&ctx, &mut app, vec![], false);
+    let rows = output.shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Text(row) if row.galley.job.text == "abcdef" => Some(row),
+        _ => None,
+    }).collect::<Vec<_>>();
+    let point = |line: usize, glyph: usize| {
+        let row = &rows[line].galley.rows[0];
+        rows[line].pos + egui::vec2(row.glyphs[glyph].pos.x, row.rect().center().y)
+    };
+    select_virtual_rectangle(&ctx, &mut app, point(0, 1), point(1, 4));
+    let cut = frame(&ctx, &mut app, vec![egui::Event::Cut], false);
+    assert!(cut.platform_output.commands.iter().any(|command| matches!(
+        command, egui::OutputCommand::CopyText(text) if text == "bcd\nbcd"
+    )));
+    assert_eq!(app.tabs[0].text, "aef\naef");
+    frame(&ctx, &mut app, vec![key_event(Key::Delete, Modifiers::NONE)], false);
+    assert_eq!(app.tabs[0].text, "af\naf");
+    frame(&ctx, &mut app, vec![key_event(Key::Backspace, Modifiers::NONE)], false);
+    assert_eq!(app.tabs[0].text, "f\nf");
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)], false);
+    }
+    assert_eq!(app.tabs[0].text, "abcdef\nabcdef");
+}
+
+#[test]
+fn virtual_editing_rectangle_cut_is_available_in_edit_menu() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.virtual_preview = true;
+    app.tabs[0].text = "abcdef\nabcdef".into();
+    let output = toolbar_frame(&ctx, &mut app, vec![]);
+    let rows = output.shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Text(row) if row.galley.job.text == "abcdef" => Some(row),
+        _ => None,
+    }).collect::<Vec<_>>();
+    let point = |line: usize, glyph: usize| {
+        let row = &rows[line].galley.rows[0];
+        rows[line].pos + egui::vec2(row.glyphs[glyph].pos.x, row.rect().center().y)
+    };
+    let (start, end) = (point(0, 1), point(1, 4));
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::ALT,
+    };
+    toolbar_frame(&ctx, &mut app, vec![
+        egui::Event::ModifiersChanged(Modifiers::ALT), egui::Event::PointerMoved(start), button(start, true),
+    ]);
+    toolbar_frame(&ctx, &mut app, vec![
+        egui::Event::ModifiersChanged(Modifiers::ALT), egui::Event::PointerMoved(end),
+    ]);
+    toolbar_frame(&ctx, &mut app, vec![
+        egui::Event::ModifiersChanged(Modifiers::ALT), button(end, false),
+    ]);
+    click_edit(&ctx, &mut app, "Cut");
+    assert_eq!(app.tabs[0].text, "aef\naef");
+    click_edit(&ctx, &mut app, "Undo");
+    assert_eq!(app.tabs[0].text, "abcdef\nabcdef");
+}
+
+#[test]
+fn virtual_editing_rectangle_targets_wrapped_visual_rows() {
+    for hidden in [false, true] {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.virtual_preview = true;
+        app.tabs[0].word_wrap = true;
+        app.tabs[0].hidden_chars = hidden;
+        let original = "0123456789".repeat(30);
+        app.tabs[0].text = original.clone().into();
+        let output = frame(&ctx, &mut app, vec![], false);
+        let line = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(row) if row.galley.job.text == original => Some(row),
+            _ => None,
+        }).unwrap();
+        assert!(line.galley.rows.len() >= 3);
+        let point = |index: usize, glyph: usize| {
+            let row = &line.galley.rows[index];
+            line.pos + egui::vec2(row.pos.x + row.glyphs[glyph].pos.x, row.rect().center().y)
+        };
+        let mut ranges = Vec::new();
+        let mut start = 0;
+        for row in &line.galley.rows[..3] {
+            ranges.push(start + 2..start + 5);
+            start += usize::from(row.char_count_excluding_newline());
+        }
+        let mut expected = original.clone();
+        for (range, text) in ranges.iter().zip(["x", "y", "z"]).rev() {
+            expected.replace_range(range.clone(), text);
+        }
+        select_virtual_rectangle(&ctx, &mut app, point(0, 2), point(2, 5));
+        frame(&ctx, &mut app, vec![egui::Event::Paste("x\ny\nz".into())], false);
+        assert_eq!(app.tabs[0].text, expected, "hidden={hidden}");
+        frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)], false);
+        assert_eq!(app.tabs[0].text, original);
+    }
+}
+
+#[test]
+fn virtual_editing_rectangle_enter_splits_lines_and_is_undoable() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.virtual_preview = true;
+    app.tabs[0].text = "abcdef\nabcdef".into();
+    let output = frame(&ctx, &mut app, vec![], false);
+    let rows = output.shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Text(row) if row.galley.job.text == "abcdef" => Some(row),
+        _ => None,
+    }).collect::<Vec<_>>();
+    let point = |line: usize, glyph: usize| {
+        let row = &rows[line].galley.rows[0];
+        rows[line].pos + egui::vec2(row.glyphs[glyph].pos.x, row.rect().center().y)
+    };
+    select_virtual_rectangle(&ctx, &mut app, point(0, 2), point(1, 4));
+    frame(&ctx, &mut app, vec![key_event(Key::Enter, Modifiers::NONE)], false);
+    assert_eq!(app.tabs[0].text, "ab\nef\nab\nef");
+    frame(&ctx, &mut app, vec![egui::Event::Text("X".into())], false);
+    assert_eq!(app.tabs[0].text, "ab\nXef\nab\nXef");
+    frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)], false);
+    frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)], false);
+    assert_eq!(app.tabs[0].text, "abcdef\nabcdef");
+}
+
+#[test]
+fn virtual_editing_reverse_rectangle_keeps_primary_caret_at_drag_end() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.virtual_preview = true;
+    app.tabs[0].text = "abcdef\nabcdef".into();
+    let output = frame(&ctx, &mut app, vec![], false);
+    let rows = output.shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Text(row) if row.galley.job.text == "abcdef" => Some(row),
+        _ => None,
+    }).collect::<Vec<_>>();
+    let point = |line: usize, glyph: usize| {
+        let row = &rows[line].galley.rows[0];
+        rows[line].pos + egui::vec2(row.glyphs[glyph].pos.x, row.rect().center().y)
+    };
+    select_virtual_rectangle(&ctx, &mut app, point(1, 4), point(0, 1));
+    frame(&ctx, &mut app, vec![egui::Event::Text("Z".into())], false);
+    frame(&ctx, &mut app, vec![key_event(Key::ArrowRight, Modifiers::NONE)], false);
+    frame(&ctx, &mut app, vec![egui::Event::Text("Q".into())], false);
+    assert_eq!(app.tabs[0].text, "aZeQf\naZef");
+}
+
+#[test]
+fn virtual_editing_rectangle_respects_tabs_and_unicode() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.virtual_preview = true;
+    app.tabs[0].hidden_chars = true;
+    let original = "prefix\tAé😀XYZ\nprefix\tAé😀XYZ";
+    app.tabs[0].text = original.into();
+    let output = frame(&ctx, &mut app, vec![], false);
+    let rows = output.shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Text(row) if row.galley.job.text == "prefix\tAé😀XYZ" => Some(row),
+        _ => None,
+    }).collect::<Vec<_>>();
+    let point = |line: usize, glyph: usize| {
+        let row = &rows[line].galley.rows[0];
+        rows[line].pos + egui::vec2(row.glyphs[glyph].pos.x, row.rect().center().y)
+    };
+    select_virtual_rectangle(&ctx, &mut app, point(0, 8), point(1, 10));
+    frame(&ctx, &mut app, vec![egui::Event::Text("Ω".into())], false);
+    assert_eq!(app.tabs[0].text, "prefix\tAΩXYZ\nprefix\tAΩXYZ");
+    frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)], false);
     assert_eq!(app.tabs[0].text, original);
-    assert!(app.message.as_deref().is_some_and(|message| message.contains("Rectangular")));
+}
+
+#[test]
+fn virtual_editing_rectangle_remains_read_only_in_tail_mode() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.virtual_preview = true;
+    app.tabs[0].text = "abcdef\nabcdef".into();
+    app.tabs[0].tail = true;
+    let output = frame(&ctx, &mut app, vec![], false);
+    let rows = output.shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Text(row) if row.galley.job.text == "abcdef" => Some(row),
+        _ => None,
+    }).collect::<Vec<_>>();
+    let point = |line: usize, glyph: usize| {
+        let row = &rows[line].galley.rows[0];
+        rows[line].pos + egui::vec2(row.glyphs[glyph].pos.x, row.rect().center().y)
+    };
+    select_virtual_rectangle(&ctx, &mut app, point(0, 1), point(1, 4));
+    frame(&ctx, &mut app, vec![egui::Event::Cut, egui::Event::Text("x".into()),
+        egui::Event::Paste("x\ny".into()), key_event(Key::Delete, Modifiers::NONE)], false);
+    assert_eq!(app.tabs[0].text, "abcdef\nabcdef");
+    assert!(app.tabs[0].tail);
+}
+
+#[test]
+fn virtual_editing_rectangle_does_not_modify_hidden_long_line_remainders() {
+    let ctx = egui::Context::default();
+    ctx.all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
+    let mut app = test_app();
+    app.virtual_preview = true;
+    let limit = crate::document::MAX_PREVIEW_LINE_BYTES;
+    let original = format!("{}\n{}", "x".repeat(limit + 20), "x".repeat(limit + 20));
+    app.tabs[0].text = original.clone().into();
+    frame(&ctx, &mut app, vec![], false);
+    for _ in 0..5 {
+        frame(&ctx, &mut app, vec![
+            egui::Event::PointerMoved(egui::pos2(200.0, 200.0)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point, delta: egui::vec2(-100000.0, 0.0),
+                phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel,
+                modifiers: Modifiers::NONE,
+            },
+        ], false);
+    }
+    let output = frame(&ctx, &mut app, vec![], false);
+    let rows = output.shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Text(row) if row.galley.job.text.starts_with("xxxx") && row.galley.job.text.ends_with('…') => Some(row),
+        _ => None,
+    }).collect::<Vec<_>>();
+    assert_eq!(rows.len(), 2);
+    let point = |line: usize| {
+        let row = &rows[line].galley.rows[0];
+        rows[line].pos + egui::vec2(row.glyphs[limit].pos.x, row.rect().center().y)
+    };
+    let (start, end) = (point(0), point(1));
+    assert!(start.x >= 40.0 && start.x <= 800.0, "hidden boundary must be visible: {start:?}");
+    select_virtual_rectangle(&ctx, &mut app, start, end);
+    frame(&ctx, &mut app, vec![egui::Event::Text("z".into())], false);
+    assert_eq!(app.tabs[0].text, original);
+    assert!(app.message.as_deref().is_some_and(|message| message.contains("visible")));
+}
+
+#[test]
+fn virtual_editing_cursor_blinks_and_uses_ibeam_only_over_text() {
+    for wrap in [false, true] {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.virtual_preview = true;
+        app.tabs[0].word_wrap = wrap;
+        app.tabs[0].text = (0..1000).map(|i| format!("row {i:04}\n")).collect::<String>().into();
+        let draw = |app: &mut App, time: f64, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                time: Some(time), events, ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| app.editor_ui(ui));
+            output.textures_delta.clear();
+            output
+        };
+        draw(&mut app, 0.0, vec![]);
+        let visible = draw(&mut app, 0.1, vec![egui::Event::PointerMoved(egui::pos2(200.0, 200.0))]);
+        let color = ctx.style_of(ctx.theme()).visuals.text_cursor.stroke.color;
+        let count = |output: &egui::FullOutput| output.shapes.iter().filter(|shape| matches!(
+            &shape.shape, egui::Shape::LineSegment { stroke, .. } if stroke.color == color
+        )).count();
+        assert!(count(&visible) > 0, "wrap={wrap}");
+        assert_eq!(visible.platform_output.cursor_icon, egui::CursorIcon::Text);
+        let hidden = draw(&mut app, 0.8, vec![]);
+        assert_eq!(count(&hidden), 0, "wrap={wrap}");
+        let reset = draw(&mut app, 0.85, vec![egui::Event::Text("x".into())]);
+        assert!(count(&reset) > 0, "typing should restart the blink");
+        let scrollbar = draw(&mut app, 0.9, vec![egui::Event::PointerMoved(egui::pos2(794.0, 200.0))]);
+        assert_ne!(scrollbar.platform_output.cursor_icon, egui::CursorIcon::Text);
+    }
+}
+
+#[test]
+#[ignore = "manual release-mode rectangular editing profile"]
+fn profile_virtual_rectangular_editing() {
+    let chunk = format!("{}needle\n", "abcdef 0123456789\n".repeat(900));
+    for copies in [600, 6000] {
+        for wrap in [false, true] {
+            for search in [false, true] {
+                let ctx = egui::Context::default();
+                ctx.all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
+                let mut app = test_app();
+                app.virtual_preview = true;
+                app.tabs[0].word_wrap = wrap;
+                app.tabs[0].text = chunk.repeat(copies).into();
+                app.tabs[0].saved_text = app.tabs[0].text.to_string();
+                if search {
+                    app.tabs[0].filter_open = true;
+                    app.tabs[0].filter_text = "needle".into();
+                    app.apply_search();
+                }
+                let output = frame(&ctx, &mut app, vec![], false);
+                let rows = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(row) if row.galley.job.text == "abcdef 0123456789" => Some(row),
+                    _ => None,
+                }).take(3).collect::<Vec<_>>();
+                assert_eq!(rows.len(), 3);
+                let point = |line: usize, glyph: usize| {
+                    let row = &rows[line].galley.rows[0];
+                    rows[line].pos + egui::vec2(row.glyphs[glyph].pos.x, row.rect().center().y)
+                };
+                select_virtual_rectangle(&ctx, &mut app, point(0, 1), point(2, 4));
+                let mut edits = Vec::new();
+                for _ in 0..5 {
+                    let start = Instant::now();
+                    frame(&ctx, &mut app, vec![egui::Event::Text("Z".into())], false);
+                    edits.push(start.elapsed());
+                    frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)], false);
+                }
+                assert_eq!(app.tabs[0].text, app.tabs[0].saved_text);
+                frame(&ctx, &mut app, vec![], false);
+                frame(&ctx, &mut app, vec![], false);
+                let before = app.status.1;
+                let start = Instant::now();
+                frame(&ctx, &mut app, vec![
+                    egui::Event::PointerMoved(egui::pos2(200.0, 200.0)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -180.0),
+                        phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel,
+                        modifiers: Modifiers::NONE,
+                    },
+                ], false);
+                frame(&ctx, &mut app, vec![], false);
+                let after = app.status.1;
+                let scroll = start.elapsed();
+                assert!(after > before, "wheel must advance after editing");
+                edits.sort();
+                eprintln!("bytes={} wrap={wrap} search={search}: rectangle edit median {:?}, max {:?}, wheel and redraw {:?}",
+                    chunk.len() * copies, edits[2], edits[4], scroll);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "manual release-mode tailing profile"]
+fn profile_virtual_tailing() {
+    use std::io::Write;
+    let path = std::env::temp_dir().join(format!(
+        "rusted-tail-profile-{}-{}.txt", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    let chunk = format!("{}needle\n", "abcdef 0123456789\n".repeat(900));
+    for copies in [600, 6000] {
+        std::fs::write(&path, chunk.repeat(copies)).unwrap();
+        for wrap in [false, true] {
+            for search in [false, true] {
+                let ctx = egui::Context::default();
+                ctx.all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
+                let mut app = test_app();
+                app.tabs.clear();
+                app.virtual_preview = true;
+                app.open_startup_file(path.clone(), true);
+                app.tabs[0].word_wrap = wrap;
+                if search {
+                    app.tabs[0].filter_open = true;
+                    app.tabs[0].filter_text = "needle".into();
+                    app.apply_search();
+                }
+                frame(&ctx, &mut app, vec![], false);
+                let mut writer = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+                let mut samples = Vec::new();
+                let mut polls = Vec::new();
+                let mut redraws = Vec::new();
+                for _ in 0..5 {
+                    writer.write_all(b"needle tail\n").unwrap();
+                    let start = Instant::now();
+                    app.update_filter(true);
+                    polls.push(start.elapsed());
+                    let redraw_start = Instant::now();
+                    frame(&ctx, &mut app, vec![], false);
+                    let output = frame(&ctx, &mut app, vec![], false);
+                    redraws.push(redraw_start.elapsed());
+                    samples.push(start.elapsed());
+                    assert!(app.tabs[0].text.ends_with("needle tail\n"));
+                    assert!(output.shapes.iter().any(|shape| matches!(
+                        &shape.shape, egui::Shape::Text(row) if row.galley.job.text == "needle tail"
+                    )), "new tail line must be rendered");
+                    if search {
+                        assert!(app.tabs[0].filter.results.iter().any(|(_, text, _)| text == "needle tail"));
+                    }
+                }
+                samples.sort();
+                polls.sort();
+                redraws.sort();
+                eprintln!("bytes={} wrap={wrap} search={search}: tail poll median {:?}, redraw median {:?}, combined median {:?}, max {:?}",
+                    chunk.len() * copies, polls[2], redraws[2], samples[2], samples[4]);
+            }
+        }
+    }
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]

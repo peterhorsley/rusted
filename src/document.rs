@@ -264,6 +264,15 @@ impl DocumentText {
         Some(start..end)
     }
 
+    pub(crate) fn line_at_byte(&mut self, byte: usize) -> Option<(usize, usize)> {
+        if byte > self.text.len() || !self.text.is_char_boundary(byte) {
+            return None;
+        }
+        let (text, index) = (&self.text, &mut self.index);
+        let line = index.get_or_insert_with(|| LineIndex::new(text)).line_at_byte(text, byte);
+        Some((line.line, byte - line.byte))
+    }
+
     pub(crate) fn preview_lines_from(&mut self, line: usize) -> Option<PreviewLines<'_>> {
         let (text, index) = (&self.text, &mut self.index);
         let index = index.get_or_insert_with(|| LineIndex::new(text));

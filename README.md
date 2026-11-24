@@ -25,16 +25,21 @@ empty row when the selection crosses it. The preview
 shows only the first 10 KiB (10,240 bytes) of a long line, with an ellipsis
 and a warning when the document contains truncated lines; mouse and
 rectangular selection cannot target the hidden remainder, although Ctrl+A
-copies it. Typing, deletion, paste, cut, linear selection replacement and
-undo/redo are supported; tailing remains read-only. Rectangular selections
-are copy-only, and editing beyond the visible long-line boundary is blocked.
+copies it. Typing, deletion, paste, cut, selection replacement and undo/redo
+are supported, including rectangular selections; tailing remains read-only.
+Rectangular edits operate on visual rows, pad short rows with spaces when
+inserting, and leave column carets for continued editing. Single-line paste
+is repeated on each row; multiline paste must have exactly one line per row.
+Each rectangular operation is undone or redone as one step. Editing beyond
+the visible long-line boundary is blocked, and overlapping column carets are
+rejected rather than editing the same text twice.
 Ctrl+A can still replace the entire document. The existing editor remains
 available via Program > Disable virtual preview. In the preview, Find results
 also wrap when Word wrap is enabled. Wrapped Find-result heights are estimated
 until viewed, so scrollbar positions can shift. Wrapped results show at most
 the first 10 KiB of each matching line, with an ellipsis.
 IME preedit is drawn as an overlay rather than reflowing wrapped text; IME
-surrounding-text deletion with a selection is not supported.
+surrounding-text deletion with a selection or column carets is not supported.
 
 Range edits and tail appends update the sparse document line index incrementally;
 arbitrary mutable access and whole-document replacement still invalidate it.
@@ -64,6 +69,11 @@ the document model, not interactive editing.
 Use `cargo test --release --locked profile_virtual_editing -- --ignored --nocapture`
 to measure headless editing frames on the sample and a tenfold copy, with and
 without an active search.
+Use `cargo test --release --locked profile_virtual_rectangular_editing -- --ignored --nocapture`
+to measure rectangular edits and wheel scrolling on synthetic 10 MB and 100 MB
+documents with wrapping and search on or off.
+Use `cargo test --release --locked profile_virtual_tailing -- --ignored --nocapture`
+to measure tail polling and redraws with the same document sizes and options.
 The normal-editor benchmark checks that wheel input changes the visible gutter lines and
 reports both the input frame and the subsequent scrolled frame. It measures
 headless egui frames, not GPU rendering or end-to-end UI latency.

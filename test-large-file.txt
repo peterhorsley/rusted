@@ -35,6 +35,23 @@
 2025-10-23 13:55:27,503 INFO T14380 [raspberrypi.detect_serial] raspberry pi com port not found
 2025-10-23 13:55:27,503 DEBUG T14380 [raspberrypi.detect_uf2] looking for raspberry pi uf2 drive
 2025-10-23 13:55:27,505 DEBUG T14380 [raspberrypi.get_removable_drives] found 0 removable drives in 1ms
+t__.<module>] interactive i
+t__.<module>] platform is w
+ket_api.websocket_api] webs
+ket_api.websocket_api] rece
+oint.dash_route] request fo
+ket_api.websocket_api] webs
+ket_api.websocket_api] webs
+ket_api.websocket_api] webs
+ket_api.websocket_api] rece
+d_detector.detect] monitor 
+d_detector.detect] monitor 
+d_detector.detect] monitor 
+errypi.detect_serial] looki
+errypi.detect_serial] found
+rrypi.detect_serial] raspbe
+errypi.detect_uf2] looking 
+errypi.get_removable_drives
 2025-10-23 13:55:27,505 INFO T14380 [raspberrypi.detect_uf2] raspberry pi uf2 drive not found
 2025-10-23 13:55:27,670 INFO T14380 [teensy.detect] teensy detection return code 0, stdout=[], stderr=[]
 2025-10-23 13:55:27,670 INFO T14380 [teensy.detect] no teensy found
