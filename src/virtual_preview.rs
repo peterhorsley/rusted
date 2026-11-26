@@ -49,19 +49,12 @@ pub(crate) fn paint_hidden_markers(ui: &egui::Ui, lines: &[DisplayedLine], clip:
 }
 
 impl App {
-    pub(crate) fn virtual_preview_ui(&mut self, ui: &mut egui::Ui) {
-        ui.label(if self.tabs[self.active].tail {
-            "Virtual editor: tailing is read-only."
-        } else {
-            "Virtual editor."
-        });
+    pub(crate) fn editor_ui(&mut self, ui: &mut egui::Ui) {
         if self.tabs[self.active].text.has_truncated_preview_lines() {
             ui.colored_label(
                 ui.visuals().warn_fg_color,
                 format!("Warning: lines over {} KiB are truncated in the preview and wrapped Find results; the full text is retained.", MAX_PREVIEW_LINE_BYTES / 1024),
             );
-        } else {
-            ui.label(format!("Preview limit: {} KiB per line.", MAX_PREVIEW_LINE_BYTES / 1024));
         }
         if self.tabs[self.active].word_wrap {
             self.wrapped_preview_ui(ui);
@@ -184,12 +177,19 @@ impl App {
             painter.rect_filled(gutter, 0.0, ui.visuals().extreme_bg_color);
             for line in first..end {
                 let y = origin.y + line as f32 * row_height;
+                let target = tab.goto_line == Some(line);
+                if target {
+                    painter.rect_filled(
+                        egui::Rect::from_min_size(egui::pos2(gutter.left(), y), egui::vec2(gutter.width(), row_height)),
+                        0.0, Color32::from_gray(70),
+                    );
+                }
                 painter.text(
                     egui::pos2(gutter.right() - char_width, y),
                     egui::Align2::RIGHT_TOP,
                     (line + 1).to_string(),
                     font.clone(),
-                    Color32::from_gray(110),
+                    if target { Color32::WHITE } else { Color32::from_gray(110) },
                 );
             }
             if scroll_end && !drag_scroll {
@@ -201,7 +201,6 @@ impl App {
             }
         });
         crate::editor::stop_tail_on_scrollbar(ui, tab, scroll_output.id);
-        self.status = (total, first_visible + 1, 1);
         tab.preview.anchor = first_visible;
         if let Some(line) = preview_selection::apply_edits(ui, tab, actions, &mut self.message, &font, f32::INFINITY, hidden, self.light_theme) {
             if line < first_visible || line >= last_visible {

@@ -761,8 +761,6 @@ pub(crate) fn replace_document(tab: &mut Tab, text: String) -> Result<(), &'stat
     if result.is_ok() {
         state.undo.push(record);
         state.redo.clear();
-        tab.col_sel = None;
-        tab.col_drag = false;
     }
     tab.preview.selection = state;
     result

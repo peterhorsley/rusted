@@ -116,44 +116,6 @@ fn search_colors(light: bool) -> (Color32, Color32, Color32) {
     }
 }
 
-pub(crate) fn search_layout(text: &str, highlights: &SearchHighlights, selected_line: Option<usize>, hidden: bool, font: &FontId, width: f32, light: bool) -> egui::text::LayoutJob {
-    let (normal, hit, selected) = search_colors(light);
-    let mut job = egui::text::LayoutJob::default();
-    job.wrap.max_width = width;
-    let append = |job: &mut egui::text::LayoutJob, s: &str, color| {
-        let shown = if hidden { std::borrow::Cow::Owned(s.replace(' ', "·")) } else { std::borrow::Cow::Borrowed(s) };
-        job.append(&shown, 0.0, egui::TextFormat { font_id: font.clone(), color, ..Default::default() });
-    };
-    let matches_current_text = highlights.active && text == highlights.snapshot;
-    if !matches_current_text && selected_line.is_none() {
-        append(&mut job, text, normal);
-        return job;
-    }
-    for (i, line) in text.split_inclusive('\n').enumerate() {
-        if selected_line == Some(i) {
-            append(&mut job, line, selected);
-            continue;
-        }
-        let content = line.strip_suffix('\n').unwrap_or(line);
-        let mut start = 0;
-        if let Some(ranges) = matches_current_text.then(|| highlights.lines.get(i)).flatten() {
-            for range in ranges {
-                if range.start < start {
-                    continue;
-                }
-                append(&mut job, &content[start..range.start], normal);
-                append(&mut job, &content[range.clone()], hit);
-                start = range.end;
-            }
-        }
-        append(&mut job, &line[start..], normal);
-    }
-    if text.is_empty() {
-        append(&mut job, "", normal);
-    }
-    job
-}
-
 fn preview_line_layout(
     text: &str, truncated: bool, matches: &[std::ops::Range<usize>], selected_line: bool,
     font: &FontId, width: f32, light: bool,
@@ -286,22 +248,6 @@ impl SearchHighlights {
         }
     }
 
-    pub(crate) fn edited(&mut self, text: &str) {
-        self.revision = None;
-        if !self.active || self.snapshot == text {
-            return;
-        }
-
-        let old: Vec<_> = self.snapshot.split('\n').collect();
-        let new: Vec<_> = text.split('\n').collect();
-        let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
-        let suffix = old[prefix..].iter().rev().zip(new[prefix..].iter().rev())
-            .take_while(|(a, b)| a == b).count();
-        let end = self.lines.len().saturating_sub(suffix);
-        self.lines.splice(prefix..end, std::iter::repeat_with(Vec::new).take(new.len() - prefix - suffix));
-        self.snapshot = text.to_owned();
-    }
-
     pub(crate) fn virtual_edit(
         &mut self, doc: &mut crate::document::DocumentText, old_revision: u64,
         range: std::ops::Range<usize>, replacement: &str, first: usize, old_last: usize,
@@ -354,19 +300,7 @@ pub(crate) struct FilterState {
     pub(crate) applied: Option<(String, bool)>,
     pub(crate) selected: Option<usize>,
     pub(crate) needs_rescan: bool,
-    pub(crate) wrap_cache: Option<FilterWrapCache>,
     pub(crate) preview_wrap_cache: Option<PreviewFilterWrapCache>,
-}
-
-pub(crate) struct FilterWrapCache {
-    pub(crate) width: f32,
-    pub(crate) font: FontId,
-    pub(crate) hidden: bool,
-    pub(crate) padding: egui::Vec2,
-    pub(crate) spacing: f32,
-    pub(crate) min_height: f32,
-    pub(crate) pixels_per_point: f32,
-    pub(crate) offsets: Vec<f32>,
 }
 
 impl FilterState {
@@ -375,7 +309,6 @@ impl FilterState {
         inserted_lines: usize, pattern: &str, case: bool,
     ) {
         self.preview_wrap_cache = None;
-        self.wrap_cache = None;
         self.selected = None;
         let start = self.results.partition_point(|entry| entry.0 < first);
         let end = self.results.partition_point(|entry| entry.0 <= old_last);
@@ -404,12 +337,8 @@ impl FilterState {
         let keep = self.line;
         let retained = self.results.partition_point(|r| r.0 < keep);
         self.results.truncate(retained);
-        if let Some(cache) = &mut self.wrap_cache {
-            cache.offsets.truncate(retained + 1);
-        }
         if self.offset > text.len() || !text.is_char_boundary(self.offset) {
             self.results.clear();
-            self.wrap_cache = None;
             self.offset = 0;
             self.line = 0;
         }

@@ -4,6 +4,7 @@ use crate::search::*;
 use crate::settings::*;
 use eframe::egui::{self, Color32, FontId, Key, RichText, TextEdit};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 pub(crate) fn history_menu(ui: &mut egui::Ui, history: &[String], tooltip: &str) -> Option<String> {
     let mut selected = None;
@@ -43,22 +44,6 @@ pub(crate) enum EditAction {
     Paste,
 }
 
-pub(crate) fn history_steps(state: &egui::text_edit::TextEditState, text: &str, redo: bool) -> usize {
-    let Some(range) = state.cursor.char_range() else { return 0 };
-    let mut undoer = state.undoer();
-    let mut current = (range, text.to_owned());
-    let mut steps = 0;
-    loop {
-        let next = if redo { undoer.redo(&current) } else { undoer.undo(&current) };
-        let Some(next) = next.cloned() else { return 0 };
-        steps += 1;
-        if next.1 != text {
-            return steps;
-        }
-        current = next;
-    }
-}
-
 pub(crate) fn clipboard_has_text() -> Result<bool, String> {
     let mut clipboard = arboard::Clipboard::new().map_err(|error| error.to_string())?;
     match clipboard.get_text() {
@@ -66,13 +51,6 @@ pub(crate) fn clipboard_has_text() -> Result<bool, String> {
         Err(arboard::Error::ContentNotAvailable) => Ok(false),
         Err(error) => Err(error.to_string()),
     }
-}
-
-pub(crate) struct PendingEdit {
-    pub(crate) tab_id: u64,
-    pub(crate) action: EditAction,
-    pub(crate) selection: Option<egui::text::CCursorRange>,
-    pub(crate) ready: bool,
 }
 
 pub(crate) fn load_icon(ctx: &egui::Context, name: &str, bytes: &[u8]) -> Result<egui::TextureHandle, String> {
@@ -117,13 +95,13 @@ pub(crate) fn filter_result_label(line: usize, text: &str, terminated: bool, hid
 }
 
 // "Live" indicator at the left edge of a tab label: a solid dot with a ring that expands and fades.
-pub(crate) fn paint_spinner(ui: &egui::Ui, label: &egui::Response) {
+pub(crate) fn paint_spinner(ui: &egui::Ui, label: &egui::Response, light_theme: bool) {
     let size = egui::TextStyle::Body.resolve(ui.style()).size * 0.8;
     let center = egui::pos2(
         label.rect.left() + ui.spacing().button_padding.x + size / 2.0,
         label.rect.center().y,
     );
-    let color = Color32::from_rgb(90, 200, 120);
+    let color = if light_theme { Color32::from_rgb(0, 120, 55) } else { Color32::from_rgb(90, 200, 120) };
     let phase = (ui.input(|i| i.time) % 1.4 / 1.4) as f32;
     let painter = ui.painter();
     painter.circle_filled(center, size * 0.22, color);
@@ -132,6 +110,26 @@ pub(crate) fn paint_spinner(ui: &egui::Ui, label: &egui::Response) {
         size * (0.22 + 0.28 * phase),
         egui::Stroke::new(1.5, color.gamma_multiply(1.0 - phase)),
     );
+}
+
+#[derive(Clone)]
+struct TabFileMetadata {
+    path: PathBuf,
+    checked: Instant,
+    details: String,
+}
+
+fn tab_file_metadata(path: &std::path::Path) -> String {
+    match std::fs::metadata(path) {
+        Ok(metadata) => {
+            let modified = match metadata.modified() {
+                Ok(time) => chrono::DateTime::<chrono::Local>::from(time).format("%Y-%m-%d %H:%M:%S %:z").to_string(),
+                Err(error) => format!("Unavailable: {error}"),
+            };
+            format!("Last modified: {modified}\nSize: {} bytes", metadata.len())
+        }
+        Err(error) => format!("File metadata unavailable: {error}"),
+    }
 }
 
 impl App {
@@ -154,17 +152,7 @@ impl App {
             if let Ok(line) = tab.goto_text.parse::<usize>() {
                 if let Some(target) = line.checked_sub(1).filter(|&line| line < tab.text.line_count()) {
                     tab.goto_line = Some(line - 1);
-                    if !self.virtual_preview {
-                        let offset = tab.text.line_start_char(target).expect("validated line");
-                        #[allow(deprecated)]
-                        let id = egui::Id::new(("editor", tab.id));
-                        let mut state = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
-                        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(offset))));
-                        state.store(ui.ctx(), id);
-                    } else {
-                        tab.preview.selection.move_to_line(tab.text.revision(), target);
-                    }
-                    tab.col_sel = None;
+                    tab.preview.selection.move_to_line(tab.text.revision(), target);
                     tab.scroll_to_goto = Some(line - 1);
                     tab.scroll_to_highlight = false;
                     tab.scroll_to_end = false;
@@ -262,7 +250,7 @@ impl App {
             self.apply_search();
         }
         if let Some(pointer_click) = replace {
-            self.replace_all(ui.ctx());
+            self.replace_all();
             if !pointer_click {
                 // Keep keyboard activation on the button, not in the editor.
                 self.focus_editor = false;
@@ -276,7 +264,7 @@ impl App {
         if tab.tail && user_interacted(ui, ui.available_rect_before_wrap()) {
             tab.tail = false;
         }
-        if self.virtual_preview && tab.word_wrap {
+        if tab.word_wrap {
             if let Some(line) = crate::virtual_filter::show_wrapped_results(ui, &mut tab.filter, tab.id, tab.tail, &font, tab.hidden_chars) {
                 tab.highlight = Some(line);
                 tab.preview.selection.move_to_line(tab.text.revision(), line);
@@ -288,11 +276,10 @@ impl App {
         }
         let mut jump = None;
         let results = &tab.filter.results;
-        let wrap = tab.word_wrap;
         let hidden = tab.hidden_chars;
         let mut selected = tab.filter.selected;
         let mut draw_rows = |ui: &mut egui::Ui, range: std::ops::Range<usize>| {
-            ui.style_mut().wrap_mode = Some(if wrap { egui::TextWrapMode::Wrap } else { egui::TextWrapMode::Extend });
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
                 for i in range {
                     let (line, text, terminated) = &results[i];
@@ -308,62 +295,15 @@ impl App {
                 }
             });
         };
-        let scroll = if wrap {
-            egui::ScrollArea::vertical().horizontal_scroll_offset(0.0)
-        } else {
-            egui::ScrollArea::both()
-        }
+        let scroll = egui::ScrollArea::both()
             .id_salt(("filter_results", tab.id))
             .auto_shrink([false, false])
             .stick_to_bottom(tab.tail);
-        if wrap {
-            scroll.show_viewport(ui, |ui, viewport| {
-                let width = ui.available_width();
-                let padding = ui.spacing().button_padding;
-                let spacing = ui.spacing().item_spacing.y;
-                let min_height = ui.spacing().interact_size.y;
-                let pixels_per_point = ui.ctx().pixels_per_point();
-                let cache = tab.filter.wrap_cache.get_or_insert_with(|| FilterWrapCache {
-                    width, font: font.clone(), hidden, padding, spacing, min_height, pixels_per_point, offsets: vec![0.0],
-                });
-                if cache.width != width || cache.font != font || cache.hidden != hidden
-                    || cache.padding != padding || cache.spacing != spacing || cache.min_height != min_height
-                    || cache.pixels_per_point != pixels_per_point
-                {
-                    *cache = FilterWrapCache {
-                        width, font: font.clone(), hidden, padding, spacing, min_height, pixels_per_point, offsets: vec![0.0],
-                    };
-                }
-                for (line, text, terminated) in &results[cache.offsets.len() - 1..] {
-                    let label = filter_result_label(*line, text, *terminated, hidden);
-                    let galley = ui.fonts_mut(|fonts| fonts.layout(
-                        label, font.clone(), Color32::WHITE, (width - 2.0 * padding.x).max(0.0),
-                    ));
-                    let height = (galley.size().y + 2.0 * padding.y).max(min_height) + spacing;
-                    cache.offsets.push(cache.offsets.last().copied().expect("filter offsets start at zero") + height);
-                }
-                let offsets = &cache.offsets;
-                ui.set_height((offsets.last().copied().expect("filter offsets start at zero") - spacing).max(0.0));
-                let start = offsets.partition_point(|offset| *offset <= viewport.min.y).saturating_sub(1).min(results.len());
-                let end = (offsets.partition_point(|offset| *offset < viewport.max.y) + 1).min(results.len());
-                let rect = egui::Rect::from_x_y_ranges(
-                    ui.max_rect().x_range(),
-                    (ui.max_rect().top() + offsets[start])..=(ui.max_rect().top() + offsets[end]),
-                );
-                ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                    ui.skip_ahead_auto_ids(start);
-                    draw_rows(ui, start..end);
-                });
-            });
-        } else {
-            scroll.show_rows(ui, row_h, results.len(), &mut draw_rows);
-        }
+        scroll.show_rows(ui, row_h, results.len(), &mut draw_rows);
         tab.filter.selected = selected;
         if let Some(line) = jump {
             tab.highlight = Some(line);
-            if self.virtual_preview {
-                tab.preview.selection.move_to_line(tab.text.revision(), line);
-            }
+            tab.preview.selection.move_to_line(tab.text.revision(), line);
             tab.scroll_to_highlight = true;
             tab.scroll_to_end = false;
             tab.tail = false;
@@ -405,6 +345,10 @@ impl App {
                     self.save_as();
                     ui.close();
                 }
+                if ui.add_enabled(self.browser.is_none(), egui::Button::new("Close").shortcut_text("Ctrl+W")).clicked() {
+                    self.close_tab(self.active);
+                    ui.close();
+                }
                 if ui.add(egui::Button::new("Reload").shortcut_text("F5 / Ctrl+R")).clicked() {
                     self.reload();
                     ui.close();
@@ -421,13 +365,9 @@ impl App {
             let editable = self.browser.is_none() && !self.tabs[self.active].tail;
             let mut action = None;
             let menu = ui.menu_button("Edit", |ui| {
-                let (can_undo, can_redo, selected) = if self.virtual_preview {
-                    let tab = &self.tabs[self.active];
-                    let (undo, redo) = tab.preview.selection.history_availability(tab.text.revision());
-                    (undo, redo, tab.preview.selection.has_selection())
-                } else {
-                    self.edit_availability(ui)
-                };
+                let tab = &self.tabs[self.active];
+                let (can_undo, can_redo) = tab.preview.selection.history_availability(tab.text.revision());
+                let selected = tab.preview.selection.has_selection();
                 if !self.edit_menu_open {
                     #[cfg(test)]
                     let status = self.clipboard_test_status.clone().unwrap_or_else(clipboard_has_text);
@@ -459,41 +399,15 @@ impl App {
                 self.edit_menu_open = false;
             }
             if let Some(action) = action {
-                if self.virtual_preview {
-                    if matches!(action, EditAction::Copy) {
-                        self.tabs[self.active].preview.selection.request_copy();
-                    } else {
-                        self.tabs[self.active].preview.selection.request_edit(action);
-                    }
-                    self.focus_editor = true;
+                if matches!(action, EditAction::Copy) {
+                    self.tabs[self.active].preview.selection.request_copy();
                 } else {
-                    let tab_id = self.tabs[self.active].id;
-                    let selection = self.editor_selection.take()
-                        .and_then(|(id, range)| if id == tab_id { Some(range) } else { None });
-                    self.pending_edit = Some(PendingEdit { tab_id, action, selection, ready: false });
+                    self.tabs[self.active].preview.selection.request_edit(action);
                 }
+                self.focus_editor = true;
                 ui.ctx().request_repaint();
             }
             ui.menu_button("Program", |ui| {
-                if ui.button(if self.virtual_preview { "Disable virtual preview" } else { "Enable virtual preview" }).clicked() {
-                    for tab in &mut self.tabs {
-                        if self.virtual_preview {
-                            if tab.preview.entry_revision.is_some_and(|revision| revision != tab.text.revision()) {
-                                #[allow(deprecated)]
-                                let id = egui::Id::new(("editor", tab.id));
-                                egui::text_edit::TextEditState::default().store(ui.ctx(), id);
-                            }
-                            tab.preview.entry_revision = None;
-                        } else {
-                            tab.preview.entry_revision = Some(tab.text.revision());
-                        }
-                    }
-                    self.virtual_preview = !self.virtual_preview;
-                    self.pending_edit = None;
-                    self.editor_selection = None;
-                    self.focus_editor = true;
-                    ui.close();
-                }
                 if ui.button(if self.light_theme { "Dark theme" } else { "Light theme" }).clicked() {
                     self.light_theme = !self.light_theme;
                     ui.ctx().set_visuals(theme_visuals(self.light_theme));
@@ -513,28 +427,59 @@ impl App {
             return;
         }
         let icon = self.about_icon.get_or_insert_with(|| load_icon(ctx, "application", APP_ICON));
+        let max_height = (ctx.content_rect().height() - 80.0).max(100.0);
         egui::Window::new("About")
             .id(egui::Id::unique("about_dialog"))
             .open(&mut self.about_open)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .collapsible(false)
             .resizable(false)
+            .default_width((ctx.content_rect().width() - 40.0).clamp(100.0, 580.0))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    match icon {
-                        Ok(icon) => { ui.image((icon.id(), egui::vec2(48.0, 48.0))); }
-                        Err(error) => { ui.colored_label(Color32::LIGHT_RED, error.as_str()); }
+                egui::ScrollArea::vertical().max_height(max_height).show(ui, |ui| {
+                    ui.set_max_width(560.0);
+                    ui.horizontal(|ui| {
+                        match icon {
+                            Ok(icon) => { ui.image((icon.id(), egui::vec2(48.0, 48.0))); }
+                            Err(error) => { ui.colored_label(Color32::LIGHT_RED, error.as_str()); }
+                        }
+                        ui.heading("RustEd");
+                    });
+                    ui.label(concat!("Version ", env!("RUSTED_VERSION")));
+                    ui.add(egui::Label::new("A lightweight text editor with search, filtering, and tailing.").extend());
+                    ui.label("Designed by Peter Horsley");
+                    ui.separator();
+                    ui.label("Command-line usage:");
+                    ui.label(RichText::new("RustEd.exe [-t] [file]").monospace());
+                    ui.label("file: Optional file to open.");
+                    ui.label("-t: Tail the file (requires a file; may also follow it).");
+                    ui.separator();
+                    ui.heading("Shortcuts");
+                    for shortcut in [
+                        "Alt + drag: Select a rectangular block.",
+                        "Ctrl + mouse wheel: Zoom editor text.",
+                        "Ctrl++ / Ctrl+- / Ctrl+0: Zoom in / out / reset the whole UI.",
+                        "Ctrl+S: Save current document.",
+                        "Ctrl+Q: Quit.",
+                        "Ctrl+W: Close current document.",
+                        "Ctrl+D: Toggle word wrap.",
+                        "Ctrl+Tab / Ctrl+Shift+Tab: Next / previous tab.",
+                        "Ctrl+F: Find / Replace.",
+                        "Ctrl+T: Toggle tail.",
+                        "Ctrl+E: Toggle hidden characters.",
+                        "F5 / Ctrl+R: Reload file.",
+                        "Ctrl+G: Go to line.",
+                    ] {
+                        ui.label(shortcut);
                     }
-                    ui.heading("RustEd");
+                    ui.separator();
+                    ui.label("The goals of RustEd are usability and speed. RustEd never prompts to save when closing a file or quitting: unsaved changes are discarded. Use Ctrl+S to save your changes whenever needed.");
+                    ui.separator();
+                    ui.heading("Total Commander integration");
+                    ui.hyperlink_to("Total Commander website", "https://www.ghisler.com/");
+                    ui.label("In Total Commander, open Configuration > Options > Edit/View and set Editor for F4 to the path of RustEd.exe. Select a file and press F4 to open it in RustEd.");
+                    ui.label("For tailing, add a button in Configuration > Change button bar: set Command to RustEd.exe and Parameters to -t \"%P%N\". Place the cursor on a file and click the button.");
                 });
-                ui.label(concat!("Version ", env!("RUSTED_VERSION")));
-                ui.add(egui::Label::new("A lightweight text editor with search, filtering, and file tailing.").extend());
-                ui.label("Designed by Peter Horsley");
-                ui.separator();
-                ui.label("Command-line usage:");
-                ui.label(RichText::new("RustEd.exe [-t] [file]").monospace());
-                ui.label("file: Optional file to open.");
-                ui.label("-t: Tail the file (requires a file; may also follow it).");
             });
     }
 
@@ -561,7 +506,7 @@ impl App {
                 toggle_filter = true;
             }
             if ui.add(toolbar_button(&icons.wrap, "Word wrap", tab.word_wrap))
-                .on_hover_text("Toggle word wrap (Ctrl+W)")
+                .on_hover_text("Toggle word wrap (Ctrl+D)")
                 .clicked()
             {
                 tab.word_wrap = !tab.word_wrap;
@@ -595,7 +540,7 @@ impl App {
             self.toggle_tail();
         }
         if let Some(pointer_click) = format_json {
-            self.format_current_json(ui.ctx());
+            self.format_current_json();
             if !pointer_click {
                 self.focus_editor = false;
             }
@@ -618,9 +563,30 @@ impl App {
                     t.tab_title()
                 };
                 let r = ui.selectable_label(self.browser.is_none() && i == self.active, title)
-                    .on_hover_text(t.tooltip());
+                    .on_hover_ui(|ui| {
+                        ui.set_max_width(ui.spacing().tooltip_width);
+                        ui.label(t.tooltip());
+                        if let Some(path) = &t.path {
+                            let id = egui::Id::unique(("tab_file_metadata", t.id));
+                            let cached = ui.ctx().data(|data| data.get_temp::<TabFileMetadata>(id));
+                            let metadata = match cached {
+                                Some(metadata) if metadata.path == *path && metadata.checked.elapsed() < Duration::from_secs(1) => metadata,
+                                _ => {
+                                    let metadata = TabFileMetadata {
+                                        path: path.clone(),
+                                        checked: Instant::now(),
+                                        details: tab_file_metadata(path),
+                                    };
+                                    ui.ctx().data_mut(|data| data.insert_temp(id, metadata.clone()));
+                                    metadata
+                                }
+                            };
+                            ui.label(metadata.details);
+                            ui.ctx().request_repaint_after(Duration::from_secs(1));
+                        }
+                    });
                 if t.tail {
-                    paint_spinner(ui, &r);
+                    paint_spinner(ui, &r, self.light_theme);
                 }
                 egui::Popup::context_menu(&r).id(ui.make_persistent_id(("tab_context", t.id))).show(|ui| {
                     if ui.button("Close").clicked() {

@@ -1,10 +1,9 @@
-use crate::editor::*;
 use crate::document::DocumentText;
 use crate::search::*;
 use crate::settings::*;
 use crate::toolbar::*;
 use crate::wrapped_preview::VirtualPreviewState;
-use eframe::egui::{self, Color32, FontId, Key, Modifiers};
+use eframe::egui::{self, Color32, Key, Modifiers};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -50,12 +49,9 @@ pub(crate) struct Tab {
     pub(crate) applied: (String, bool),
     pub(crate) focus_filter: bool,
     pub(crate) word_wrap: bool,
-    pub(crate) col_sel: Option<ColSel>,
-    pub(crate) col_drag: bool,
     pub(crate) hidden_chars: bool,
     pub(crate) tail: bool,
     pub(crate) scroll_to_end: bool,
-    pub(crate) row_index: RowIndex,
     pub(crate) preview: VirtualPreviewState,
 }
 
@@ -226,18 +222,14 @@ pub(crate) struct App {
     pub(crate) about_open: bool,
     pub(crate) light_theme: bool,
     pub(crate) about_icon: Option<Result<egui::TextureHandle, String>>,
-    pub(crate) editor_selection: Option<(u64, egui::text::CCursorRange)>,
-    pub(crate) pending_edit: Option<PendingEdit>,
     pub(crate) edit_menu_open: bool,
     pub(crate) clipboard_status: Result<bool, String>,
-    pub(crate) virtual_preview: bool,
     #[cfg(windows)]
     pub(crate) launches: Option<std::sync::mpsc::Receiver<Result<crate::single_instance::Launch, String>>>,
     #[cfg(test)]
     pub(crate) clipboard_test_status: Option<Result<bool, String>>,
     pub(crate) window: WindowState,
     pub(crate) last_poll: Instant,
-    pub(crate) status: (usize, usize, usize),
 }
 
 // Replaces the tab's contents with the file on disk, discarding unsaved edits.
@@ -334,6 +326,7 @@ impl eframe::App for App {
         #[cfg(windows)]
         self.handle_launches();
         self.tab_shortcuts(ctx);
+        self.close_shortcut(ctx);
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
             self.browser = None;
             self.new_tab(None, String::new(), false, 0);
@@ -415,7 +408,7 @@ impl eframe::App for App {
                 self.editor_ui(ui);
             }
         });
-        if self.virtual_preview && self.browser.is_none() && Some(self.virtual_status()) != shown_status {
+        if self.browser.is_none() && self.virtual_status() != shown_status {
             root.ctx().request_repaint();
         }
         self.about_ui(root.ctx());
@@ -423,26 +416,21 @@ impl eframe::App for App {
 }
 
 impl App {
-    fn virtual_status(&mut self) -> (usize, usize, Option<(usize, usize)>) {
+    fn virtual_status(&mut self) -> (usize, Option<(usize, usize)>) {
         let tab = &mut self.tabs[self.active];
         let total = tab.text.line_count();
-        let first = tab.preview.anchor.min(total - 1) + 1;
         let caret = tab.preview.selection.caret_position(&mut tab.text);
-        (total, first, caret)
+        (total, caret)
     }
 
-    pub(crate) fn status_ui(&mut self, ui: &mut egui::Ui) -> Option<(usize, usize, Option<(usize, usize)>)> {
-        let virtual_status = if self.virtual_preview { Some(self.virtual_status()) } else { None };
+    pub(crate) fn status_ui(&mut self, ui: &mut egui::Ui) -> (usize, Option<(usize, usize)>) {
+        let virtual_status = self.virtual_status();
         ui.horizontal(|ui| {
-            let (total, l, c) = self.status;
-            if let Some((total, l, caret)) = virtual_status {
-                let (line, column) = caret.map_or(("-".to_owned(), "-".to_owned()), |(line, column)| {
-                    (line.to_string(), column.to_string())
-                });
-                ui.label(format!("Lines: {total}    Ln: {line}    Col: {column}    First visible: {l}"));
-            } else {
-                ui.label(format!("Lines: {total}    Ln: {l}    Col: {c}"));
-            }
+            let (total, caret) = virtual_status;
+            let (line, column) = caret.map_or(("-".to_owned(), "-".to_owned()), |(line, column)| {
+                (line.to_string(), column.to_string())
+            });
+            ui.label(format!("Lines: {total}    Ln: {line}    Col: {column}"));
             if let Some(m) = &self.message {
                 ui.colored_label(Color32::LIGHT_RED, m);
             }
@@ -491,7 +479,7 @@ impl App {
 
     pub(crate) fn view_shortcuts(&mut self, ctx: &egui::Context) {
         if self.browser.is_none() {
-            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::W)) {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::D)) {
                 let tab = &mut self.tabs[self.active];
                 tab.word_wrap = !tab.word_wrap;
             }
@@ -502,6 +490,12 @@ impl App {
             if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::T)) {
                 self.toggle_tail();
             }
+        }
+    }
+
+    pub(crate) fn close_shortcut(&mut self, ctx: &egui::Context) {
+        if self.browser.is_none() && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::W)) {
+            self.close_tab(self.active);
         }
     }
 
@@ -552,33 +546,6 @@ impl App {
         self.focus_editor = true;
     }
 
-    pub(crate) fn edit_availability(&self, ui: &egui::Ui) -> (bool, bool, bool) {
-        let tab = &self.tabs[self.active];
-        #[allow(deprecated)]
-        let id = egui::Id::new(("editor", tab.id));
-        let state = egui::text_edit::TextEditState::load(ui.ctx(), id);
-        let undo = state.as_ref().is_some_and(|s| history_steps(s, &tab.text, false) > 0);
-        let redo = state.as_ref().is_some_and(|s| history_steps(s, &tab.text, true) > 0);
-        let selected = if let Some(selection) = tab.col_sel {
-            let shown: String = if tab.hidden_chars {
-                tab.text.chars().map(|c| if c == ' ' { '·' } else { c }).collect()
-            } else {
-                tab.text.clone()
-            };
-            let job = egui::text::LayoutJob::simple(
-                shown, FontId::monospace(self.font_size), Color32::WHITE, f32::INFINITY,
-            );
-            let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
-            column_text(&tab.text, &selection, &galley).chars().any(|c| c != '\n')
-        } else {
-            self.editor_selection
-                .filter(|(id, _)| *id == tab.id)
-                .map(|(_, range)| !range.is_empty())
-                .unwrap_or(false)
-        };
-        (undo, redo, selected)
-    }
-
     pub(crate) fn new(cc: &eframe::CreationContext<'_>, file: Option<PathBuf>, tail: bool) -> Self {
         let light_theme = load_light_theme();
         cc.egui_ctx.set_visuals(theme_visuals(light_theme));
@@ -598,11 +565,8 @@ impl App {
             about_open: false,
             light_theme: light_theme,
             about_icon: None,
-            editor_selection: None,
-            pending_edit: None,
             edit_menu_open: false,
             clipboard_status: Ok(false),
-            virtual_preview: false,
             #[cfg(windows)]
             launches: None,
             #[cfg(test)]
@@ -613,7 +577,6 @@ impl App {
                 maximized: false,
             }),
             last_poll: Instant::now(),
-            status: (1, 1, 1),
         };
         if let Some(p) = file {
             app.open_startup_file(p, tail);
@@ -661,9 +624,6 @@ impl App {
             hidden_chars: false,
             tail: false,
             scroll_to_end: false,
-            col_sel: None,
-            col_drag: false,
-            row_index: RowIndex::default(),
             preview: VirtualPreviewState::default(),
         });
         self.next_id += 1;
@@ -816,46 +776,19 @@ impl App {
         }
     }
 
-    pub(crate) fn replace_tab_text(&mut self, ctx: &egui::Context, text: String) {
+    pub(crate) fn replace_tab_text(&mut self, text: String) {
         let tab = &mut self.tabs[self.active];
         if text == tab.text {
             return;
         }
-        if self.virtual_preview {
-            if let Err(error) = crate::preview_selection::replace_document(tab, text) {
-                self.message = Some(error.to_owned());
-                return;
-            }
-            self.focus_editor = true;
+        if let Err(error) = crate::preview_selection::replace_document(tab, text) {
+            self.message = Some(error.to_owned());
             return;
         }
-        #[allow(deprecated)]
-        let id = egui::Id::new(("editor", tab.id));
-        let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
-        let old_range = state.cursor.char_range()
-            .unwrap_or_else(|| egui::text::CCursorRange::one(egui::text::CCursor::new(0)));
-        let cursor = usize::from(old_range.primary.index).min(text.chars().count());
-        let new_range = egui::text::CCursorRange::one(egui::text::CCursor::new(cursor));
-        let mut undoer = state.undoer();
-        undoer.add_undo(&(old_range, tab.text.clone()));
-        undoer.feed_state(ctx.input(|input| input.time), &(new_range, text.clone()));
-        undoer.add_undo(&(new_range, text.clone()));
-        state.set_undoer(undoer);
-        state.cursor.set_char_range(Some(new_range));
-        state.store(ctx, id);
-        tab.text = text.into();
-        tab.search_highlights.edited(&tab.text);
-        tab.search_highlights.set_revision(tab.text.revision());
-        tab.dirty = tab.text != tab.saved_text;
-        tab.highlight = None;
-        tab.col_sel = None;
-        tab.col_drag = false;
-        tab.filter.applied = None;
-        self.editor_selection = Some((tab.id, new_range));
         self.focus_editor = true;
     }
 
-    pub(crate) fn replace_all(&mut self, ctx: &egui::Context) {
+    pub(crate) fn replace_all(&mut self) {
         let tab = &self.tabs[self.active];
         if tab.tail {
             return;
@@ -864,12 +797,12 @@ impl App {
             remember_history(&mut self.replace_history, &tab.replace_text);
         }
         if let Some(text) = replace_matches(&tab.text, &tab.filter_text, &tab.replace_text, tab.case_sensitive) {
-            self.replace_tab_text(ctx, text);
+            self.replace_tab_text(text);
             self.update_filter(false);
         }
     }
 
-    pub(crate) fn format_current_json(&mut self, ctx: &egui::Context) {
+    pub(crate) fn format_current_json(&mut self) {
         let tab = &self.tabs[self.active];
         if tab.tail || self.browser.is_some() {
             return;
@@ -877,7 +810,7 @@ impl App {
         match format_json(&tab.text) {
             Ok(formatted) => {
                 self.message = None;
-                self.replace_tab_text(ctx, formatted);
+                self.replace_tab_text(formatted);
             }
             Err(error) => self.message = Some(format!("Cannot format JSON: {error}")),
         }

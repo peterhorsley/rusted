@@ -12,7 +12,6 @@ pub(crate) struct VirtualPreviewState {
     pub(crate) anchor: usize,
     anchor_row: usize,
     pub(crate) was_wrapped: bool,
-    pub(crate) entry_revision: Option<u64>,
     wrap: Option<WrapIndex>,
     pub(crate) selection: PreviewSelection,
 }
@@ -72,7 +71,6 @@ fn measure_last_page(
 
 impl App {
     pub(crate) fn wrapped_preview_ui(&mut self, ui: &mut egui::Ui) {
-        ui.label("Wrapped scrollbar positions are estimated until lines have been viewed.");
         let tab = &mut self.tabs[self.active];
         let focus_id = egui::Id::unique(("virtual_preview", tab.id));
         crate::editor::stop_tail_on_editor_scroll(ui, tab, focus_id);
@@ -227,9 +225,17 @@ impl App {
             );
             painter.rect_filled(gutter, 0.0, ui.visuals().extreme_bg_color);
             for row in rows {
+                let target = tab.goto_line == Some(row.line);
+                if target {
+                    painter.rect_filled(
+                        egui::Rect::from_min_size(egui::pos2(gutter.left(), row.pos.y), egui::vec2(gutter.width(), row_height)),
+                        0.0, Color32::from_gray(70),
+                    );
+                }
                 painter.text(
                     egui::pos2(gutter.right() - char_width, row.pos.y),
-                    egui::Align2::RIGHT_TOP, (row.line + 1).to_string(), font.clone(), Color32::from_gray(110),
+                    egui::Align2::RIGHT_TOP, (row.line + 1).to_string(), font.clone(),
+                    if target { Color32::WHITE } else { Color32::from_gray(110) },
                 );
             }
             if end && jump.is_none() && !drag_scroll {
@@ -243,7 +249,6 @@ impl App {
         crate::editor::stop_tail_on_scrollbar(ui, tab, scroll_output.id);
         tab.preview.anchor = first_visible;
         tab.preview.anchor_row = first_visible_row;
-        self.status = (total, first_visible + 1, 1);
         if let Some(line) = preview_selection::apply_edits(ui, tab, actions, &mut self.message, &font, width, hidden, self.light_theme) {
             if line < first_visible || line >= last_visible {
                 tab.scroll_to_goto = Some(line);

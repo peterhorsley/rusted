@@ -4,10 +4,8 @@ A minimal, fast, cross-platform GUI text editor written in Rust (egui/eframe).
 
 ## Large-file performance
 
-The normal editor still lays out the entire document with egui's `TextEdit`,
-so large files can block the UI. Program > Enable virtual preview switches to
-an experimental editor that lays out only visible lines.
-Use Word wrap (or Ctrl+W) to wrap the preview. Wrapped scroll geometry is
+The editor lays out only visible lines.
+Use Word wrap (or Ctrl+D) to wrap text. Wrapped scroll geometry is
 estimated for unvisited lines and refined as they are viewed, so the scrollbar
 and distant drag positions can shift. Resizing or changing the font rebuilds
 that geometry, retaining the current logical line.
@@ -18,17 +16,17 @@ the whole document, and Ctrl+C or Edit > Copy copies it. Ctrl+Left/Right moves
 by words, Ctrl+Up/Down moves to the document start/end, and Shift extends the
 selection with these shortcuts. Ctrl+Backspace/Delete deletes by word.
 Double-click selects a word and triple-click selects the logical line.
-The status bar shows the first visible line and the primary caret's logical
-line and column (both one-based). Columns count Unicode characters; a tab
+The status bar shows the primary caret's logical line and column (both
+one-based). Columns count Unicode characters; a tab
 counts as one character, and virtual space beyond a line is not counted.
 Rectangular selection uses visual rows when wrapped and can take time to copy
 across many lines.
 Find results can be searched and opened, and tailing still reads the original
 file. Search matches and the selected Find-result line are highlighted in the
-visible preview. Show hidden characters displays spaces, tabs and real line
+visible text. Show hidden characters displays spaces, tabs and real line
 endings without modifying the document. A wrapped line ending may occupy an
 additional visual row when it does not fit; rectangular copying includes an
-empty row when the selection crosses it. The preview
+empty row when the selection crosses it. The editor
 shows only the first 10 KiB (10,240 bytes) of a long line, with an ellipsis
 and a warning when the document contains truncated lines; mouse and
 rectangular selection cannot target the hidden remainder, although Ctrl+A
@@ -43,9 +41,8 @@ is repeated on each row; multiline paste must have exactly one line per row.
 Each rectangular operation is undone or redone as one step. Editing beyond
 the visible long-line boundary is blocked, and overlapping column carets are
 rejected rather than editing the same text twice.
-Ctrl+A can still replace the entire document. The existing editor remains
-available via Program > Disable virtual preview. In the preview, Find results
-also wrap when Word wrap is enabled. Wrapped Find-result heights are estimated
+Ctrl+A can still replace the entire document. Find results also wrap when Word
+wrap is enabled. Wrapped Find-result heights are estimated
 until viewed, so scrollbar positions can shift. Wrapped results show at most
 the first 10 KiB of each matching line, with an ellipsis.
 IME preedit is drawn as an overlay rather than reflowing wrapped text; IME
@@ -54,18 +51,14 @@ surrounding-text deletion with a selection or column carets is not supported.
 Range edits and tail appends update the sparse document line index incrementally;
 arbitrary mutable access and whole-document replacement still invalidate it.
 The document remains a contiguous string, so edits can move the following text,
-and indexing an edited line can scan that entire line. Switching back to the
-normal editor clears its undo history for tabs changed in the virtual editor;
-the two editors have separate histories. Wrapped Find results in
-the normal editor can still require whole-result layout. Responsive editing,
+and indexing an edited line can scan that entire line. Responsive editing,
 wrapping and tailing of 100 MB files are not yet established.
 Replace All and Format JSON scan the whole document and retain the old and new
 text for undo, so they can take time and use substantial memory on large files.
 
-To profile the optional local sample, run
-`cargo test --release --locked profile_large_file_editor -- --ignored --nocapture`.
-Use `cargo test --release --locked profile_virtual_preview -- --ignored --nocapture`
-to measure the experimental preview, including its Find results panel.
+To profile the optional local sample, use
+`cargo test --release --locked profile_virtual_preview -- --ignored --nocapture`
+to measure the editor, including its Find results panel.
 Use `cargo test --release --locked profile_wrapped_virtual_preview -- --ignored --nocapture`
 to measure the wrapped preview.
 Use `cargo test --release --locked profile_preview_wrapped_find -- --ignored --nocapture`
@@ -207,13 +200,22 @@ it and discards any unsaved edits.
 
 An asterisk on a file tab marks unsaved changes; pathless Untitled tabs never
 show an asterisk. Tabs wrap onto additional rows when they do not fit across
-the window. Right-click a tab to close it,
+the window. Hover over a file tab to see its path, last modification time in local time and
+size on disk in bytes. Right-click a tab to close it,
 close all other tabs, or copy its file path. Middle-click also closes a tab.
-Closing a file discards unsaved changes without prompting.
+Closing a file with Ctrl+W or quitting with Ctrl+Q discards unsaved changes without prompting.
 Use Ctrl+Tab and Ctrl+Shift+Tab to cycle through open tabs.
+Ctrl+mouse wheel zooms the editor text; Ctrl++, Ctrl+- and Ctrl+0 zoom or reset
+the whole UI.
+
+To use RustEd with [Total Commander](https://www.ghisler.com/), set the
+RustEd.exe path under Configuration > Options > Edit/View > Editor for F4.
+Then select a file and press F4. For tailing, add a button under Configuration >
+Change button bar with RustEd.exe as its command and `-t "%P%N"` as its
+parameters; place the cursor on a file and click the button.
 
 The Edit menu provides undo, redo, cut, copy and paste. The Program > About
-dialog shows the application version, description, designer and command-line usage.
+dialog shows application information, shortcuts and integration instructions.
 The toolbar beneath the file tabs opens Filter / Find and controls word wrap,
 hidden characters and tailing for the current tab.
 Word wrap and hidden-character markers also apply to the filter results.
@@ -224,13 +226,12 @@ disabled while tailing. Find and Replace each offer a dropdown of their last
 10 nonempty values, shared across tabs for the current session.
 The Find bar offers five background colors for matching lines, defaulting to Dark Green. Search replaces
 the previous highlights; changing the color updates the current highlights.
-Matching text is white. In the normal editor, editing a highlighted line clears
-its highlight until the next search; the virtual editor updates edited lines
-and Find results immediately. Newly tailed matches are highlighted automatically. Dark Gray
-uses the normal editor background. The main editor is read-only while tailing.
+Matching text is white. Edited lines and Find results update immediately.
+Newly tailed matches are highlighted automatically. Dark Gray uses the
+editor background. The main editor is read-only while tailing.
 Double-click a search result to jump to its line, shown in yellow text.
 Use File > Go to line (Ctrl+G) to jump to a line and mark its line number white.
-Use Ctrl+W, Ctrl+E and Ctrl+T respectively to toggle them.
+Use Ctrl+D, Ctrl+E and Ctrl+T respectively to toggle them.
 Enabling tail reloads the file and discards any unsaved edits; editing actions
 are disabled while tailing. Tail scrolling moves to the bottom-left of the editor.
 Toolbar icons are embedded in the executable.

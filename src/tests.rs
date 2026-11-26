@@ -1,9 +1,7 @@
 use crate::app::*;
 use crate::document::DocumentText;
-use crate::editor::*;
 use crate::search::*;
 use crate::settings::*;
-use crate::toolbar::*;
 use eframe::egui::{self, Color32, FontId, Key, Modifiers};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -24,11 +22,8 @@ fn test_app() -> App {
         about_open: false,
         light_theme: false,
         about_icon: None,
-        editor_selection: None,
-        pending_edit: None,
         edit_menu_open: false,
         clipboard_status: Ok(false),
-        virtual_preview: false,
         #[cfg(windows)]
         launches: None,
         clipboard_test_status: Some(Ok(true)),
@@ -38,7 +33,6 @@ fn test_app() -> App {
             maximized: false,
         },
         last_poll: Instant::now(),
-        status: (1, 1, 1),
     };
     app.new_tab(None, "abcdefghij\nabcdefghij\nabcdefghij\nabcdefghij".into(), false, 0);
     app
@@ -266,81 +260,6 @@ fn frame(ctx: &egui::Context, app: &mut App, mut events: Vec<egui::Event>, alt: 
 }
 
 #[test]
-#[ignore = "manual release-mode profile using test-large-file.txt"]
-fn profile_large_file_editor() {
-    let path = std::env::var_os("RUSTED_PROFILE_FILE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("test-large-file.txt"));
-    assert!(path.is_file(), "{} is required", path.display());
-    let start = Instant::now();
-    let mut app = test_app();
-    app.open_path(path.clone());
-    assert!(app.message.is_none(), "{:?}", app.message);
-    eprintln!(
-        "file: {} ({} bytes on disk, {} normalized bytes)",
-        path.display(), std::fs::metadata(&path).unwrap().len(), app.tabs[app.active].text.len()
-    );
-    eprintln!("open: {:?}", start.elapsed());
-    let ctx = egui::Context::default();
-    ctx.all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
-    let first_gutter_line = |output: &egui::FullOutput| {
-        output.shapes.iter().filter_map(|shape| match &shape.shape {
-            egui::Shape::Text(text) if text.pos.x < 100.0 => text.galley.job.text.parse::<usize>().ok(),
-            _ => None,
-        }).min()
-    };
-    for (name, action) in [("initial", 0), ("redraw", 1), ("search", 2), ("wrap", 3), ("hidden", 4)] {
-        let start = Instant::now();
-        match action {
-            2 => {
-                app.tabs[app.active].filter_open = true;
-                app.tabs[app.active].filter_text = "response".into();
-                app.apply_search();
-                let matches: usize = app.tabs[app.active].search_highlights.lines.iter().map(Vec::len).sum();
-                eprintln!("search matches: {matches}");
-            }
-            3 => app.tabs[app.active].word_wrap = true,
-            4 => app.tabs[app.active].hidden_chars = true,
-            _ => {}
-        }
-        eprintln!("{name} setup: {:?}", start.elapsed());
-        let start = Instant::now();
-        let output = frame(&ctx, &mut app, Vec::new(), false);
-        eprintln!("{name} frame: {:?}", start.elapsed());
-        let before = first_gutter_line(&output).expect("no visible gutter line before wheel");
-        drop(output);
-        let events = vec![
-            egui::Event::PointerMoved(egui::pos2(200.0, 200.0)),
-            egui::Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Point,
-                delta: egui::Vec2::ZERO,
-                phase: egui::TouchPhase::Start,
-                source: egui::MouseWheelSource::Wheel,
-                modifiers: Modifiers::NONE,
-            },
-            egui::Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Point,
-                delta: egui::vec2(0.0, -180.0),
-                phase: egui::TouchPhase::Move,
-                source: egui::MouseWheelSource::Wheel,
-                modifiers: Modifiers::NONE,
-            },
-        ];
-        let start = Instant::now();
-        let output = frame(&ctx, &mut app, events, false);
-        eprintln!("{name} wheel frame: {:?}", start.elapsed());
-        drop(output);
-        let start = Instant::now();
-        let output = frame(&ctx, &mut app, Vec::new(), false);
-        eprintln!("{name} scrolled frame: {:?}", start.elapsed());
-        let after = first_gutter_line(&output).expect("no visible gutter line after wheel");
-        assert!(after > before, "{name} wheel did not advance: {before} -> {after}");
-        eprintln!("{name} wheel: gutter line {before} -> {after}");
-        drop(output);
-    }
-}
-
-#[test]
 fn document_wide_selection_copy_paste_and_undo_with_view_options() {
     for wrap in [false, true] {
         let ctx = egui::Context::default();
@@ -380,12 +299,12 @@ fn document_line_index_tracks_unicode_and_edits() {
     let verify = |document: &mut DocumentText| {
         let expected = document.split('\n').map(str::to_owned).collect::<Vec<_>>();
         assert_eq!(document.line_count(), expected.len());
-        let mut chars = 0;
+        let mut byte = 0;
         for (line, content) in expected.iter().enumerate() {
-            assert_eq!(document.line_start_char(line), Some(chars), "line {line}");
-            chars += content.chars().count() + 1;
+            assert_eq!(document.line_range(line), Some(byte..byte + content.len()), "line {line}");
+            byte += content.len() + 1;
         }
-        assert_eq!(document.line_start_char(expected.len()), None);
+        assert_eq!(document.line_range(expected.len()), None);
     };
     verify(&mut document);
     let at = egui::text::CharIndex(0);
@@ -400,11 +319,11 @@ fn document_line_index_tracks_unicode_and_edits() {
     *document = "😀\nlast".to_owned();
     verify(&mut document);
     *document = "a\nb".to_owned();
-    assert_eq!(document.line_start_char(1), Some(2));
+    assert_eq!(document.line_range(1), Some(2..3));
     *document = "ab\n".to_owned();
-    assert_eq!(document.line_start_char(1), Some(3));
+    assert_eq!(document.line_range(1), Some(3..3));
     egui::TextBuffer::replace_with(&mut document, "x\n");
-    assert_eq!(document.line_start_char(1), Some(2));
+    assert_eq!(document.line_range(1), Some(2..2));
     assert_eq!(egui::TextBuffer::take(&mut document), "x\n");
     verify(&mut document);
 }
@@ -417,9 +336,9 @@ fn virtual_preview_line_index_handles_long_unicode_lines_and_mutation() {
     let mut document = DocumentText::from(text);
     let rows = document.preview_lines_from(259).unwrap().collect::<Vec<_>>();
     assert_eq!(rows, vec![("short", false), ("", false), (&long[..limit - 1], true), ("after", false), ("", false)]);
-    assert_eq!(document.line_start_char(261), Some(260 * 6 + 1));
-    assert_eq!(document.line_start_char(262), Some(260 * 6 + 1 + long.chars().count() + 1));
-    assert_eq!(document.line_start_char(263), Some(260 * 6 + 1 + long.chars().count() + 1 + "after\n".len()));
+    assert_eq!(document.line_range(261).unwrap().start, 260 * 6 + 1);
+    assert_eq!(document.line_range(262).unwrap().start, 260 * 6 + 1 + long.len() + 1);
+    assert_eq!(document.line_range(263).unwrap().start, 260 * 6 + 1 + long.len() + 1 + "after\n".len());
     assert!(document.preview_lines_from(264).is_none());
     document.push_str("tail");
     assert_eq!(document.preview_lines_from(263).unwrap().collect::<Vec<_>>(), vec![("tail", false)]);
@@ -435,11 +354,26 @@ fn virtual_rows(output: &egui::FullOutput) -> Vec<String> {
 }
 
 #[test]
+fn viewport_editor_is_default_and_has_no_mode_switch() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.tabs[0].text = (0..1000).map(|i| format!("row {i:04}\n")).collect::<String>().into();
+    let output = goto_frame(&ctx, &mut app, vec![]);
+    let visible = virtual_rows(&output);
+    assert_eq!(visible.first().map(String::as_str), Some("row 0000"));
+    assert!(visible.len() < 100, "only viewport rows should be laid out");
+    let output = goto_click(&ctx, &mut app, find_label(&output, "Program"));
+    find_label(&output, "About");
+    assert!(!output.shapes.iter().any(|shape| matches!(
+        &shape.shape, egui::Shape::Text(text) if text.galley.job.text.contains("virtual preview")
+    )));
+}
+
+#[test]
 fn virtual_preview_layouts_only_viewport_and_navigates() {
     let ctx = egui::Context::default();
     ctx.all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs[0].text = (0..10000).map(|i| format!("row {i:05}\n")).collect::<String>().into();
     frame(&ctx, &mut app, vec![], false);
     let rows = virtual_rows(&frame(&ctx, &mut app, vec![], false));
@@ -479,7 +413,6 @@ fn virtual_editing_unicode_selection_history_and_search() {
     for wrap in [false, true] {
         let ctx = egui::Context::default();
         let mut app = test_app();
-        app.virtual_preview = true;
         app.tabs[0].word_wrap = wrap;
         app.tabs[0].text = "aé\nhit\nlast".into();
         app.tabs[0].saved_text = app.tabs[0].text.to_string();
@@ -519,7 +452,6 @@ fn virtual_editing_unicode_selection_history_and_search() {
 fn virtual_editing_enter_tab_and_delete_join_lines() {
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs[0].text = "ab".into();
     frame(&ctx, &mut app, vec![], false);
     frame(&ctx, &mut app, vec![key_event(Key::ArrowRight, Modifiers::NONE)], false);
@@ -535,7 +467,6 @@ fn virtual_editing_preserves_input_order_within_a_frame() {
     for wrap in [false, true] {
         let ctx = egui::Context::default();
         let mut app = test_app();
-        app.virtual_preview = true;
         app.tabs[0].word_wrap = wrap;
         app.tabs[0].text = "end".into();
         frame(&ctx, &mut app, vec![], false);
@@ -559,7 +490,6 @@ fn virtual_editing_rejects_hidden_remainder_and_tail_mutations() {
     for wrap in [false, true] {
         let ctx = egui::Context::default();
         let mut app = test_app();
-        app.virtual_preview = true;
         app.tabs[0].word_wrap = wrap;
         let long = "x".repeat(crate::document::MAX_PREVIEW_LINE_BYTES + 5);
         app.tabs[0].text = long.clone().into();
@@ -581,7 +511,6 @@ fn virtual_editing_rejects_hidden_remainder_and_tail_mutations() {
 fn virtual_editing_ime_commit_does_not_duplicate_composition_keys() {
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs[0].text = "abc".into();
     frame(&ctx, &mut app, vec![], false);
     frame(&ctx, &mut app, vec![
@@ -609,7 +538,6 @@ fn virtual_editing_rectangle_pads_short_lines_and_retains_carets() {
     for (wrap, hidden) in [(false, false), (true, false), (false, true), (true, true)] {
         let ctx = egui::Context::default();
         let mut app = test_app();
-        app.virtual_preview = true;
         app.tabs[0].word_wrap = wrap;
         app.tabs[0].hidden_chars = hidden;
         app.tabs[0].text = "abcdef\nx\nabcdef".into();
@@ -653,7 +581,6 @@ fn virtual_editing_rectangle_pads_short_lines_and_retains_carets() {
 fn virtual_editing_rectangle_multiline_paste_is_atomic() {
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs[0].text = "abcdef\nabcdef\nabcdef".into();
     let output = frame(&ctx, &mut app, vec![], false);
     let rows = output.shapes.iter().filter_map(|shape| match &shape.shape {
@@ -681,7 +608,6 @@ fn virtual_editing_rectangle_multiline_paste_is_atomic() {
 fn virtual_editing_rectangle_cut_and_repeated_delete() {
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs[0].text = "abcdef\nabcdef".into();
     let output = frame(&ctx, &mut app, vec![], false);
     let rows = output.shapes.iter().filter_map(|shape| match &shape.shape {
@@ -712,7 +638,6 @@ fn virtual_editing_rectangle_cut_and_repeated_delete() {
 fn virtual_editing_rectangle_cut_is_available_in_edit_menu() {
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs[0].text = "abcdef\nabcdef".into();
     let output = toolbar_frame(&ctx, &mut app, vec![]);
     let rows = output.shapes.iter().filter_map(|shape| match &shape.shape {
@@ -747,7 +672,6 @@ fn virtual_editing_rectangle_targets_wrapped_visual_rows() {
     for hidden in [false, true] {
         let ctx = egui::Context::default();
         let mut app = test_app();
-        app.virtual_preview = true;
         app.tabs[0].word_wrap = true;
         app.tabs[0].hidden_chars = hidden;
         let original = "0123456789".repeat(30);
@@ -784,7 +708,6 @@ fn virtual_editing_rectangle_targets_wrapped_visual_rows() {
 fn virtual_editing_rectangle_enter_splits_lines_and_is_undoable() {
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs[0].text = "abcdef\nabcdef".into();
     let output = frame(&ctx, &mut app, vec![], false);
     let rows = output.shapes.iter().filter_map(|shape| match &shape.shape {
@@ -809,7 +732,6 @@ fn virtual_editing_rectangle_enter_splits_lines_and_is_undoable() {
 fn virtual_editing_reverse_rectangle_keeps_primary_caret_at_drag_end() {
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs[0].text = "abcdef\nabcdef".into();
     let output = frame(&ctx, &mut app, vec![], false);
     let rows = output.shapes.iter().filter_map(|shape| match &shape.shape {
@@ -831,7 +753,6 @@ fn virtual_editing_reverse_rectangle_keeps_primary_caret_at_drag_end() {
 fn virtual_editing_rectangle_respects_tabs_and_unicode() {
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs[0].hidden_chars = true;
     let original = "prefix\tAé😀XYZ\nprefix\tAé😀XYZ";
     app.tabs[0].text = original.into();
@@ -855,7 +776,6 @@ fn virtual_editing_rectangle_respects_tabs_and_unicode() {
 fn virtual_editing_rectangle_remains_read_only_in_tail_mode() {
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs[0].text = "abcdef\nabcdef".into();
     app.tabs[0].tail = true;
     let output = frame(&ctx, &mut app, vec![], false);
@@ -879,7 +799,7 @@ fn virtual_editing_rectangle_does_not_modify_hidden_long_line_remainders() {
     let ctx = egui::Context::default();
     ctx.all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
     let mut app = test_app();
-    app.virtual_preview = true;
+
     let limit = crate::document::MAX_PREVIEW_LINE_BYTES;
     let original = format!("{}\n{}", "x".repeat(limit + 20), "x".repeat(limit + 20));
     app.tabs[0].text = original.clone().into();
@@ -917,7 +837,6 @@ fn virtual_editing_cursor_blinks_and_uses_ibeam_only_over_text() {
     for wrap in [false, true] {
         let ctx = egui::Context::default();
         let mut app = test_app();
-        app.virtual_preview = true;
         app.tabs[0].word_wrap = wrap;
         app.tabs[0].text = (0..1000).map(|i| format!("row {i:04}\n")).collect::<String>().into();
         let draw = |app: &mut App, time: f64, events: Vec<egui::Event>| {
@@ -956,7 +875,6 @@ fn profile_virtual_rectangular_editing() {
                 let ctx = egui::Context::default();
                 ctx.all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
                 let mut app = test_app();
-                app.virtual_preview = true;
                 app.tabs[0].word_wrap = wrap;
                 app.tabs[0].text = chunk.repeat(copies).into();
                 app.tabs[0].saved_text = app.tabs[0].text.to_string();
@@ -986,7 +904,7 @@ fn profile_virtual_rectangular_editing() {
                 assert_eq!(app.tabs[0].text, app.tabs[0].saved_text);
                 frame(&ctx, &mut app, vec![], false);
                 frame(&ctx, &mut app, vec![], false);
-                let before = app.status.1;
+                let before = app.tabs[app.active].preview.anchor + 1;
                 let start = Instant::now();
                 frame(&ctx, &mut app, vec![
                     egui::Event::PointerMoved(egui::pos2(200.0, 200.0)),
@@ -997,7 +915,7 @@ fn profile_virtual_rectangular_editing() {
                     },
                 ], false);
                 frame(&ctx, &mut app, vec![], false);
-                let after = app.status.1;
+                let after = app.tabs[app.active].preview.anchor + 1;
                 let scroll = start.elapsed();
                 assert!(after > before, "wheel must advance after editing");
                 edits.sort();
@@ -1025,7 +943,7 @@ fn profile_virtual_tailing() {
                 ctx.all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
                 let mut app = test_app();
                 app.tabs.clear();
-                app.virtual_preview = true;
+
                 app.open_startup_file(path.clone(), true);
                 app.tabs[0].word_wrap = wrap;
                 if search {
@@ -1077,7 +995,6 @@ fn profile_virtual_tailing() {
 fn virtual_editing_menu_undo_redo_and_clipboard() {
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs[0].text = "original".into();
     toolbar_frame(&ctx, &mut app, vec![]);
     toolbar_frame(&ctx, &mut app, vec![egui::Event::Text("x".into())]);
@@ -1106,7 +1023,6 @@ fn virtual_editing_goto_moves_caret_to_target() {
     for wrap in [false, true] {
         let ctx = egui::Context::default();
         let mut app = test_app();
-        app.virtual_preview = true;
         app.tabs[0].word_wrap = wrap;
         app.tabs[0].text = (0..100).map(|i| format!("line {i}\n")).collect::<String>().into();
         goto_frame(&ctx, &mut app, vec![]);
@@ -1121,31 +1037,11 @@ fn virtual_editing_goto_moves_caret_to_target() {
 }
 
 #[test]
-fn virtual_editing_clears_stale_normal_undo_when_switching_back() {
-    let ctx = egui::Context::default();
-    let mut app = test_app();
-    app.tabs[0].text = "original".into();
-    goto_frame(&ctx, &mut app, vec![]);
-    goto_frame(&ctx, &mut app, vec![egui::Event::Text("n".into())]);
-    let output = goto_frame(&ctx, &mut app, vec![]);
-    let output = goto_click(&ctx, &mut app, find_label(&output, "Program"));
-    goto_click(&ctx, &mut app, find_label(&output, "Enable virtual preview"));
-    goto_frame(&ctx, &mut app, vec![egui::Event::Text("v".into())]);
-    let edited = app.tabs[0].text.to_string();
-    let output = goto_frame(&ctx, &mut app, vec![]);
-    let output = goto_click(&ctx, &mut app, find_label(&output, "Program"));
-    goto_click(&ctx, &mut app, find_label(&output, "Disable virtual preview"));
-    goto_frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)]);
-    assert_eq!(app.tabs[0].text, edited);
-}
-
-#[test]
 fn virtual_editing_keeps_wheel_scrolling_responsive() {
     for wrap in [false, true] {
         let ctx = egui::Context::default();
         ctx.all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
         let mut app = test_app();
-        app.virtual_preview = true;
         app.tabs[0].word_wrap = wrap;
         app.tabs[0].text = (0..10000).map(|i| format!("row {i:05}\n")).collect::<String>().into();
         frame(&ctx, &mut app, vec![], false);
@@ -1175,7 +1071,7 @@ fn virtual_editing_save_preserves_crlf_and_undo_tracks_saved_state() {
     let mut app = test_app();
     app.tabs.clear();
     app.open_path(path.clone());
-    app.virtual_preview = true;
+
     frame(&ctx, &mut app, vec![], false);
     frame(&ctx, &mut app, vec![egui::Event::Text("x".into())], false);
     app.save();
@@ -1199,7 +1095,6 @@ fn profile_virtual_editing() {
         for search in [false, true] {
             let ctx = egui::Context::default();
             let mut app = test_app();
-            app.virtual_preview = true;
             app.tabs[0].text = sample.repeat(copies).into();
             app.tabs[0].saved_text = app.tabs[0].text.to_string();
             if search {
@@ -1240,7 +1135,6 @@ fn virtual_preview_linear_mouse_selection_copies_across_unicode_lines() {
     for (wrap, hidden) in [(false, false), (true, false), (false, true), (true, true)] {
         let ctx = egui::Context::default();
         let mut app = test_app();
-        app.virtual_preview = true;
         app.tabs[0].word_wrap = wrap;
         app.tabs[0].hidden_chars = hidden;
         app.tabs[0].text = "aé 😀z\nsecond\nthird".into();
@@ -1278,7 +1172,7 @@ fn virtual_preview_hidden_markers_preserve_text_and_show_real_endings() {
             ctx.set_pixels_per_point(scale);
             let mut app = test_app();
             app.font_size = font_size;
-            app.virtual_preview = true;
+
             app.tabs[0].word_wrap = wrap;
             app.tabs[0].text = "a é\tz\n\nfinal".into();
             app.tabs[0].filter_text = "é".into();
@@ -1328,7 +1222,6 @@ fn virtual_preview_hidden_markers_respect_truncation_and_tail_append() {
         let mut writer = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
         let ctx = egui::Context::default();
         let mut app = test_app();
-        app.virtual_preview = true;
         app.tabs.clear();
         app.open_startup_file(path.clone(), true);
         app.tabs[0].word_wrap = wrap;
@@ -1358,7 +1251,6 @@ fn virtual_preview_highlights_search_matches_and_selected_line() {
         for light in [false, true] {
             let ctx = egui::Context::default();
             let mut app = test_app();
-            app.virtual_preview = true;
             app.light_theme = light;
             app.tabs[0].word_wrap = wrap;
             app.tabs[0].text = format!("İx first\nother İX {}\nplain", "words ".repeat(30)).into();
@@ -1399,7 +1291,6 @@ fn virtual_preview_search_highlighting_handles_truncation_and_stale_text() {
     for wrap in [false, true] {
         let ctx = egui::Context::default();
         let mut app = test_app();
-        app.virtual_preview = true;
         app.tabs[0].word_wrap = wrap;
         let limit = crate::document::MAX_PREVIEW_LINE_BYTES;
         app.tabs[0].text = format!("{}needle", "x".repeat(limit - 2)).into();
@@ -1430,7 +1321,6 @@ fn virtual_preview_search_background_stays_behind_text_selection() {
     for wrap in [false, true] {
         let ctx = egui::Context::default();
         let mut app = test_app();
-        app.virtual_preview = true;
         app.tabs[0].word_wrap = wrap;
         app.tabs[0].hidden_chars = true;
         app.tabs[0].text = "abc needle def".into();
@@ -1477,7 +1367,6 @@ fn virtual_preview_highlights_search_matches_added_by_tail() {
         let mut writer = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
         let ctx = egui::Context::default();
         let mut app = test_app();
-        app.virtual_preview = true;
         app.tabs.clear();
         app.open_startup_file(path.clone(), true);
         app.tabs[0].word_wrap = wrap;
@@ -1506,7 +1395,6 @@ fn virtual_preview_select_all_copies_complete_document_including_long_lines() {
     for wrap in [false, true] {
         let ctx = egui::Context::default();
         let mut app = test_app();
-        app.virtual_preview = true;
         app.tabs[0].word_wrap = wrap;
         let text = format!("head\n{}😀\ntail", "long".repeat(crate::document::MAX_PREVIEW_LINE_BYTES / 4 + 1));
         app.tabs[0].text = text.clone().into();
@@ -1529,7 +1417,6 @@ fn virtual_word_navigation_matches_egui_and_preserves_selection() {
         ] {
             let ctx = egui::Context::default();
             let mut app = test_app();
-            app.virtual_preview = true;
             app.tabs[0].word_wrap = wrap;
             app.tabs[0].text = text.into();
             frame(&ctx, &mut app, vec![], false);
@@ -1569,7 +1456,6 @@ fn virtual_navigation_home_end_and_control_arrows_work_with_selection_and_editin
     for wrap in [false, true] {
         let ctx = egui::Context::default();
         let mut app = test_app();
-        app.virtual_preview = true;
         app.tabs[0].word_wrap = wrap;
         app.tabs[0].text = "first word\nsecond line\nlast".into();
         frame(&ctx, &mut app, vec![], false);
@@ -1614,7 +1500,6 @@ fn virtual_multi_click_selects_word_and_line() {
     ] {
         let ctx = egui::Context::default();
         let mut app = test_app();
-        app.virtual_preview = true;
         app.tabs[0].word_wrap = wrap;
         app.tabs[0].hidden_chars = hidden;
         app.tabs[0].tail = tail;
@@ -1659,7 +1544,6 @@ fn virtual_multi_click_selects_word_and_line() {
 fn virtual_wrapped_home_end_and_multiclick_target_the_correct_rows() {
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs[0].word_wrap = true;
     let text = "abcdefghijklmnopqrstuvwxyz".repeat(4);
     app.tabs[0].text = format!("{text}\nlast").into();
@@ -1701,7 +1585,6 @@ fn virtual_wrapped_home_end_and_multiclick_target_the_correct_rows() {
 fn virtual_word_selection_and_navigation_respect_the_long_line_limit() {
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs[0].text = format!("{}\nnext", "x".repeat(20_000)).into();
     let output = frame(&ctx, &mut app, vec![], false);
     let line = output.shapes.iter().find_map(|shape| match &shape.shape {
@@ -1745,7 +1628,6 @@ fn virtual_word_deletion_supports_undo_and_column_carets() {
     for wrap in [false, true] {
         let ctx = egui::Context::default();
         let mut app = test_app();
-        app.virtual_preview = true;
         app.tabs[0].word_wrap = wrap;
         app.tabs[0].text = "one two\nthree".into();
         frame(&ctx, &mut app, vec![], false);
@@ -1789,7 +1671,6 @@ fn virtual_word_deletion_supports_undo_and_column_carets() {
 fn virtual_word_shortcuts_keep_tailing_read_only() {
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs[0].tail = true;
     app.tabs[0].text = "first second".into();
     frame(&ctx, &mut app, vec![], false);
@@ -1808,7 +1689,6 @@ fn virtual_preview_keyboard_extends_selection_across_lines() {
     for wrap in [false, true] {
         let ctx = egui::Context::default();
         let mut app = test_app();
-        app.virtual_preview = true;
         app.tabs[0].word_wrap = wrap;
         app.tabs[0].text = "abcd\nABCD\nlast".into();
         let output = frame(&ctx, &mut app, vec![], false);
@@ -1841,7 +1721,7 @@ fn virtual_preview_keyboard_extends_selection_across_lines() {
 fn virtual_preview_edit_menu_copies_selection_without_editing() {
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
+
     toolbar_frame(&ctx, &mut app, vec![]);
     toolbar_frame(&ctx, &mut app, vec![key_event(Key::A, Modifiers::COMMAND)]);
     let menu = open_edit(&ctx, &mut app);
@@ -1867,7 +1747,6 @@ fn virtual_preview_selection_survives_tail_append_but_not_other_changes() {
     let mut writer = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs.clear();
     app.open_startup_file(path.clone(), true);
     frame(&ctx, &mut app, vec![], false);
@@ -1893,7 +1772,6 @@ fn virtual_preview_keyboard_selects_unicode_and_scrolls_to_document_end() {
         let ctx = egui::Context::default();
         ctx.all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
         let mut app = test_app();
-        app.virtual_preview = true;
         app.tabs[0].word_wrap = wrap;
         app.tabs[0].text = format!("é😀z\n{}", (0..1000).map(|i| format!("row {i:04}\n")).collect::<String>()).into();
         let output = frame(&ctx, &mut app, vec![], false);
@@ -1926,7 +1804,7 @@ fn virtual_preview_drag_selection_autoscrolls_horizontally() {
             let ctx = egui::Context::default();
             ctx.all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
             let mut app = test_app();
-            app.virtual_preview = true;
+
             let text = "0123456789".repeat(300);
             app.tabs[0].text = format!("{text}\n{text}").into();
             frame(&ctx, &mut app, vec![], false);
@@ -1989,7 +1867,6 @@ fn virtual_preview_diagonal_drag_scrolls_both_axes() {
     let ctx = egui::Context::default();
     ctx.all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs[0].text = (0..1000).map(|i| format!("row {i:04} {}\n", "abcdefghij".repeat(200))).collect::<String>().into();
     let output = frame(&ctx, &mut app, vec![], false);
     let row = output.shapes.iter().find_map(|shape| match &shape.shape {
@@ -2024,7 +1901,6 @@ fn virtual_selection_drag_scroll_stops_tailing() {
     for (wrap, horizontal) in [(false, true), (false, false), (true, false)] {
         let ctx = egui::Context::default();
         let mut app = test_app();
-        app.virtual_preview = true;
         app.tabs[0].word_wrap = wrap;
         app.tabs[0].text = format!("{}\n", "long text ".repeat(200)).into();
         app.tabs[0].tail = true;
@@ -2049,7 +1925,7 @@ fn tail_append_does_not_override_horizontal_drag_scroll() {
     let ctx = egui::Context::default();
     ctx.all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
     let mut app = test_app();
-    app.virtual_preview = true;
+
     let text = "abcdefghij".repeat(300);
     app.tabs[0].text = text.clone().into();
     frame(&ctx, &mut app, vec![], false);
@@ -2085,7 +1961,6 @@ fn tail_append_does_not_override_horizontal_drag_scroll() {
 fn wrapped_selection_horizontal_drag_does_not_stop_tailing() {
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs[0].word_wrap = true;
     app.tabs[0].text = "long text ".repeat(200).into();
     app.tabs[0].tail = true;
@@ -2108,7 +1983,6 @@ fn virtual_preview_drag_selection_autoscrolls() {
         let ctx = egui::Context::default();
         ctx.all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
         let mut app = test_app();
-        app.virtual_preview = true;
         app.tabs[0].word_wrap = wrap;
         app.tabs[0].text = (0..1000).map(|i| format!("row {i:04}\n")).collect::<String>().into();
         let output = frame(&ctx, &mut app, vec![], false);
@@ -2143,7 +2017,6 @@ fn virtual_preview_rectangular_selection_copies_offscreen_rows() {
         let ctx = egui::Context::default();
         ctx.all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
         let mut app = test_app();
-        app.virtual_preview = true;
         app.tabs[0].word_wrap = wrap;
         app.tabs[0].text = (0..1000).map(|i| format!("row {i:04}\n")).collect::<String>().into();
         let output = frame(&ctx, &mut app, vec![], false);
@@ -2183,7 +2056,6 @@ fn virtual_preview_rectangular_selection_copies_columns_after_tabs() {
             let ctx = egui::Context::default();
             ctx.set_pixels_per_point(scale);
             let mut app = test_app();
-            app.virtual_preview = true;
             app.tabs[0].word_wrap = wrap;
             app.tabs[0].hidden_chars = hidden;
             app.tabs[0].text = "prefix\tABCDEFG\nprefix\tABCDEFG".into();
@@ -2222,7 +2094,6 @@ fn virtual_preview_rectangular_selection_copies_columns_after_tabs() {
 fn virtual_preview_rectangular_selection_spans_wrapped_visual_rows() {
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs[0].word_wrap = true;
     let text = "0123456789".repeat(30);
     app.tabs[0].text = text.clone().into();
@@ -2255,7 +2126,7 @@ fn virtual_preview_rectangular_selection_spans_wrapped_visual_rows() {
 fn virtual_preview_truncates_long_lines_without_losing_following_rows() {
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
+
     let limit = crate::document::MAX_PREVIEW_LINE_BYTES;
     app.tabs[0].text = format!("{}😀end\nrow after", "x".repeat(limit - 1) + &"y".repeat(100_000)).into();
     let output = frame(&ctx, &mut app, vec![], false);
@@ -2274,7 +2145,6 @@ fn virtual_preview_warns_only_when_lines_exceed_limit_and_keeps_full_text() {
     for wrap in [false, true] {
         let ctx = egui::Context::default();
         let mut app = test_app();
-        app.virtual_preview = true;
         app.tabs[0].word_wrap = wrap;
         app.tabs[0].text = "x".repeat(limit).into();
         let warning = |output: &egui::FullOutput| output.shapes.iter().any(|shape| matches!(
@@ -2316,7 +2186,6 @@ fn virtual_preview_warns_when_tail_extends_line_past_limit() {
     let mut writer = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs.clear();
     app.open_startup_file(path.clone(), true);
     let warning = |output: &egui::FullOutput| output.shapes.iter().any(|shape| matches!(
@@ -2332,26 +2201,9 @@ fn virtual_preview_warns_when_tail_extends_line_past_limit() {
 }
 
 #[test]
-fn virtual_preview_menu_switch_preserves_text() {
-    let ctx = egui::Context::default();
-    let mut app = test_app();
-    let original = app.tabs[0].text.to_string();
-    let output = goto_frame(&ctx, &mut app, vec![]);
-    let output = goto_click(&ctx, &mut app, find_label(&output, "Program"));
-    goto_click(&ctx, &mut app, find_label(&output, "Enable virtual preview"));
-    assert!(app.virtual_preview);
-    let output = goto_frame(&ctx, &mut app, vec![]);
-    let output = goto_click(&ctx, &mut app, find_label(&output, "Program"));
-    goto_click(&ctx, &mut app, find_label(&output, "Disable virtual preview"));
-    assert!(!app.virtual_preview);
-    assert_eq!(app.tabs[0].text, original);
-}
-
-#[test]
 fn virtual_preview_scrollbar_drag_changes_visible_content() {
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs[0].text = (0..10000).map(|i| format!("row {i:05}\n")).collect::<String>().into();
     frame(&ctx, &mut app, vec![], false);
     frame(&ctx, &mut app, vec![], false);
@@ -2373,7 +2225,6 @@ fn virtual_preview_scrollbar_drag_preserves_selection() {
         for (rectangular, hidden) in [(false, false), (true, false), (false, true), (true, true)] {
             let ctx = egui::Context::default();
             let mut app = test_app();
-            app.virtual_preview = true;
             app.tabs[0].word_wrap = wrap;
             app.tabs[0].hidden_chars = hidden;
             app.tabs[0].text = (0..10000).map(|i| format!("row {i:05} sample\n")).collect::<String>().into();
@@ -2401,7 +2252,7 @@ fn virtual_preview_scrollbar_drag_preserves_selection() {
             assert!(app.tabs[0].preview.selection.has_selection(), "selection lost on scrollbar press: wrap={wrap}, rectangular={rectangular}");
             frame(&ctx, &mut app, vec![egui::Event::PointerMoved(scrollbar_end)], false);
             frame(&ctx, &mut app, vec![button(scrollbar_end, false)], false);
-            assert!(app.status.1 > 1000, "scrollbar failed to navigate: wrap={wrap}");
+            assert!((app.tabs[app.active].preview.anchor + 1) > 1000, "scrollbar failed to navigate: wrap={wrap}");
             app.tabs[0].preview.selection.request_copy();
             let output = frame(&ctx, &mut app, vec![], false);
             assert!(output.platform_output.commands.iter().any(|command| matches!(
@@ -2415,7 +2266,6 @@ fn virtual_preview_scrollbar_drag_preserves_selection() {
 fn virtual_preview_horizontal_scrollbar_preserves_selection() {
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs[0].hidden_chars = true;
     let text = format!("row {}\n", "wide text ".repeat(120));
     app.tabs[0].text = text.clone().into();
@@ -2468,7 +2318,6 @@ fn virtual_preview_goto_and_tail_show_updated_document() {
     let mut writer = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs.clear();
     app.open_startup_file(path.clone(), true);
     goto_frame(&ctx, &mut app, vec![]);
@@ -2503,11 +2352,13 @@ fn wrapped_virtual_preview_wraps_and_scrolls_without_overlapping_lines() {
     let ctx = egui::Context::default();
     ctx.all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs[0].word_wrap = true;
     app.tabs[0].text = (0..1000).map(|i| format!("row {i:05} é\t{}\n", "long word ".repeat(20))).collect::<String>().into();
     let size = egui::vec2(400.0, 600.0);
     let output = wrapped_frame(&ctx, &mut app, size, vec![]);
+    assert!(!output.shapes.iter().any(|shape| matches!(
+        &shape.shape, egui::Shape::Text(text) if text.galley.job.text.starts_with("Wrapped scrollbar positions are estimated")
+    )));
     let rows = output.shapes.iter().filter_map(|shape| match &shape.shape {
         egui::Shape::Text(text) if text.galley.job.text.starts_with("row ") => Some(text),
         _ => None,
@@ -2533,12 +2384,12 @@ fn wrapped_virtual_preview_wraps_and_scrolls_without_overlapping_lines() {
         },
     ]);
     let output = wrapped_frame(&ctx, &mut app, size, vec![]);
-    assert!(virtual_rows(&output)[0] > first, "first={first:?}, after={:?}, status={:?}", virtual_rows(&output), app.status);
+    assert!(virtual_rows(&output)[0] > first, "first={first:?}, after={:?}, status={:?}", virtual_rows(&output), app.tabs[app.active].preview.anchor + 1);
     app.tabs[0].scroll_to_goto = Some(900);
     wrapped_frame(&ctx, &mut app, size, vec![]);
     let output = wrapped_frame(&ctx, &mut app, size, vec![]);
     assert!(virtual_rows(&output).iter().any(|text| text.starts_with("row 00900")), "{:?}", virtual_rows(&output));
-    let before_resize = app.status.1;
+    let before_resize = app.tabs[app.active].preview.anchor + 1;
     let output = wrapped_frame(&ctx, &mut app, egui::vec2(300.0, 600.0), vec![]);
     assert!(virtual_rows(&output).iter().any(|text| text.starts_with(&format!("row {:05}", before_resize - 1))));
     app.font_size = 20.0;
@@ -2553,7 +2404,6 @@ fn wrapped_virtual_preview_wraps_and_scrolls_without_overlapping_lines() {
 fn wrapped_virtual_preview_hidden_ending_wraps_and_rectangle_copies_visual_rows() {
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs[0].word_wrap = true;
     app.tabs[0].hidden_chars = true;
     let size = egui::vec2(400.0, 600.0);
@@ -2611,7 +2461,6 @@ fn wrapped_virtual_preview_hidden_toggle_preserves_position_inside_long_line() {
     let ctx = egui::Context::default();
     ctx.all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs[0].word_wrap = true;
     let text = format!("{}end", "long word ".repeat(600));
     app.tabs[0].text = format!("{text}\nnext").into();
@@ -2644,7 +2493,6 @@ fn wrapped_virtual_preview_hidden_toggle_preserves_position_inside_long_line() {
 fn wrapped_virtual_preview_marks_only_real_line_endings() {
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs[0].word_wrap = true;
     app.tabs[0].hidden_chars = true;
     let text = "word ".repeat(35);
@@ -2671,7 +2519,7 @@ fn profile_virtual_preview_hidden_markers() {
     let mut app = test_app();
     app.open_path(path);
     assert!(app.message.is_none(), "{:?}", app.message);
-    app.virtual_preview = true;
+
     app.tabs[app.active].filter_text = "response".into();
     app.apply_search();
     for wrap in [false, true] {
@@ -2706,7 +2554,6 @@ fn profile_virtual_preview_hidden_markers() {
 fn wrapped_virtual_preview_invalidates_geometry_on_same_length_edit() {
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs[0].word_wrap = true;
     app.tabs[0].text = format!("row first {}\nrow second", "a".repeat(30)).into();
     let size = egui::vec2(300.0, 400.0);
@@ -2735,7 +2582,6 @@ fn wrapped_virtual_preview_preserves_line_geometry_at_different_scales() {
         let ctx = egui::Context::default();
         ctx.set_pixels_per_point(scale);
         let mut app = test_app();
-        app.virtual_preview = true;
         app.tabs[0].word_wrap = true;
         app.font_size = 17.0;
         app.tabs[0].text = (0..20).map(|i| format!("row {i:05} é\t{}\n", "some words ".repeat(10))).collect::<String>().into();
@@ -2756,7 +2602,6 @@ fn wrapped_virtual_preview_preserves_line_geometry_at_different_scales() {
 fn wrapped_virtual_preview_scrollbar_and_mode_switch() {
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs[0].word_wrap = true;
     app.tabs[0].text = (0..10000).map(|i| format!("row {i:05} {}\n", "wide words ".repeat(15))).collect::<String>().into();
     let size = egui::vec2(400.0, 600.0);
@@ -2771,8 +2616,8 @@ fn wrapped_virtual_preview_scrollbar_and_mode_switch() {
     wrapped_frame(&ctx, &mut app, size, vec![egui::Event::PointerMoved(end)]);
     wrapped_frame(&ctx, &mut app, size, vec![button(end, false)]);
     let output = wrapped_frame(&ctx, &mut app, size, vec![]);
-    assert!(app.status.1 > 1000, "{:?}", virtual_rows(&output));
-    let line = app.status.1;
+    assert!((app.tabs[app.active].preview.anchor + 1) > 1000, "{:?}", virtual_rows(&output));
+    let line = app.tabs[app.active].preview.anchor + 1;
     app.tabs[0].word_wrap = false;
     let output = wrapped_frame(&ctx, &mut app, size, vec![]);
     assert!(virtual_rows(&output).iter().any(|text| text.starts_with(&format!("row {:05}", line - 1))));
@@ -2781,7 +2626,7 @@ fn wrapped_virtual_preview_scrollbar_and_mode_switch() {
     assert!(virtual_rows(&output).iter().any(|text| text.starts_with(&format!("row {:05}", line - 1))));
     wrapped_frame(&ctx, &mut app, size, vec![key_event(Key::PageDown, Modifiers::NONE)]);
     wrapped_frame(&ctx, &mut app, size, vec![]);
-    assert!(app.status.1 > line);
+    assert!((app.tabs[app.active].preview.anchor + 1) > line);
 }
 
 #[test]
@@ -2796,7 +2641,6 @@ fn wrapped_virtual_preview_follows_tail_after_append() {
     let mut writer = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs.clear();
     app.open_startup_file(path.clone(), true);
     app.tabs[0].word_wrap = true;
@@ -2822,7 +2666,6 @@ fn profile_virtual_preview_long_lines() {
             let ctx = egui::Context::default();
             ctx.all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
             let mut app = test_app();
-            app.virtual_preview = true;
             app.tabs[0].word_wrap = wrap;
             app.tabs[0].text = text.clone().into();
             let start = Instant::now();
@@ -2871,7 +2714,7 @@ fn profile_wrapped_virtual_preview() {
     let mut app = test_app();
     app.open_path(path);
     assert!(app.message.is_none(), "{:?}", app.message);
-    app.virtual_preview = true;
+
     let ctx = egui::Context::default();
     ctx.all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
     goto_frame(&ctx, &mut app, vec![]);
@@ -2893,7 +2736,7 @@ fn profile_wrapped_virtual_preview() {
     let start = Instant::now();
     let output = goto_frame(&ctx, &mut app, vec![]);
     eprintln!("wrapped deep jump: {:?}", start.elapsed());
-    assert_eq!(app.status.1, target + 1);
+    assert_eq!((app.tabs[app.active].preview.anchor + 1), target + 1);
     assert!(output.shapes.iter().any(|shape| matches!(
         &shape.shape, egui::Shape::Text(text) if text.galley.job.text == target_text
     )), "deep target text was not rendered");
@@ -2926,7 +2769,7 @@ fn profile_virtual_preview() {
     let mut app = test_app();
     app.open_path(path.clone());
     assert!(app.message.is_none(), "{:?}", app.message);
-    app.virtual_preview = true;
+
     eprintln!("open {}: {:?}", path.display(), start.elapsed());
     let ctx = egui::Context::default();
     for name in ["initial", "redraw", "search", "deep"] {
@@ -2957,15 +2800,6 @@ fn profile_virtual_preview() {
     let start = Instant::now();
     goto_frame(&ctx, &mut app, vec![]);
     eprintln!("search scrolled frame: {:?}", start.elapsed());
-}
-
-fn has_linear_selection(output: &egui::FullOutput, color: Color32) -> bool {
-    output.shapes.iter().any(|shape| match &shape.shape {
-        egui::Shape::Text(text) => text.galley.rows.iter().any(|row| {
-            row.visuals.mesh.vertices.iter().any(|vertex| vertex.color == color)
-        }),
-        _ => false,
-    })
 }
 
 fn filter_frame(ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>) -> egui::FullOutput {
@@ -3058,24 +2892,23 @@ fn filter_results_follow_wrap_and_hidden_character_settings() {
         _ => None,
     }).unwrap();
     assert!(second.pos.y >= first.pos.y + first.galley.rect.height());
-    let offsets = &app.tabs[0].filter.wrap_cache.as_ref().unwrap().offsets;
-    assert!((second.pos.y - first.pos.y - (offsets[1] - offsets[0])).abs() < 1.0);
     assert!(output.shapes.iter().any(|shape| matches!(
         &shape.shape, egui::Shape::Text(text) if text.galley.job.text == "     3  hit·last"
     )));
     assert_eq!(app.tabs[0].text, format!("{long}\nhit second\nhit last"));
 
-    let old_width = app.tabs[0].filter.wrap_cache.as_ref().unwrap().width;
-    let old_height = app.tabs[0].filter.wrap_cache.as_ref().unwrap().offsets[1];
+    let old_height = first.galley.rect.height();
     let input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 600.0))),
         ..Default::default()
     };
     let mut output = ctx.run_ui(input, |ui| app.filter_ui(ui));
     output.textures_delta.clear();
-    let cache = app.tabs[0].filter.wrap_cache.as_ref().unwrap();
-    assert!(cache.width < old_width);
-    assert!(cache.offsets[1] > old_height);
+    let resized = output.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.job.text.starts_with("     1  hit·───→") => Some(text),
+        _ => None,
+    }).unwrap();
+    assert!(resized.galley.rect.height() > old_height);
 
     app.tabs[0].word_wrap = false;
     app.tabs[0].hidden_chars = false;
@@ -3083,82 +2916,6 @@ fn filter_results_follow_wrap_and_hidden_character_settings() {
     assert!(output.shapes.iter().any(|shape| matches!(
         &shape.shape, egui::Shape::Text(text) if text.galley.job.text == format!("     1  {long}") && text.galley.rows.len() == 1
     )));
-}
-
-#[test]
-fn wrapped_filter_row_heights_match_layout_at_different_scales() {
-    for font_size in [14.0, 30.0, 60.0] {
-        for scale in [1.0, 1.25] {
-            let ctx = egui::Context::default();
-            ctx.set_pixels_per_point(scale);
-            let mut app = test_app();
-            app.font_size = font_size;
-            app.tabs[0].text = format!("hit {}\nhit second", "word ".repeat(36)).into();
-            app.tabs[0].filter_text = "hit".into();
-            app.tabs[0].filter_open = true;
-            app.tabs[0].word_wrap = true;
-            app.apply_search();
-            let run = |app: &mut App| {
-                let input = egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 2000.0))),
-                    ..Default::default()
-                };
-                let mut output = ctx.run_ui(input, |ui| app.filter_ui(ui));
-                output.textures_delta.clear();
-                output
-            };
-            run(&mut app);
-            let output = run(&mut app);
-            let row = |prefix: &str| output.shapes.iter().find_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.galley.job.text.starts_with(prefix) => Some(text.pos.y),
-                _ => None,
-            }).unwrap_or_else(|| panic!("missing {prefix} at font size {font_size}, scale {scale}"));
-            let offsets = &app.tabs[0].filter.wrap_cache.as_ref().unwrap().offsets;
-            assert!((row("     2  hit second") - row("     1  hit ") - offsets[1]).abs() < 1.0,
-                "font size {font_size}, scale {scale}");
-        }
-    }
-}
-
-#[test]
-fn wrapped_filter_results_scroll_and_update_after_appends() {
-    let ctx = egui::Context::default();
-    let mut app = test_app();
-    app.tabs[0].text = (0..60).map(|i| format!("hit {i} {}", "word ".repeat((i % 5 + 1) * 35)))
-        .collect::<Vec<_>>().join("\n").into();
-    app.tabs[0].filter_text = "hit".into();
-    app.tabs[0].filter_open = true;
-    app.tabs[0].word_wrap = true;
-    app.apply_search();
-    filter_frame(&ctx, &mut app, vec![]);
-    let output = filter_frame(&ctx, &mut app, vec![]);
-    let visible = output.shapes.iter().filter(|shape| matches!(
-        &shape.shape, egui::Shape::Text(text) if text.galley.job.text.contains("hit ")
-    )).count();
-    assert!(visible < 30, "wrapped results should only render visible rows");
-    let offsets = &app.tabs[0].filter.wrap_cache.as_ref().unwrap().offsets;
-    let offset = offsets[25];
-    let height = *offsets.last().unwrap();
-    let input = egui::RawInput {
-        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
-        ..Default::default()
-    };
-    let mut output = ctx.run_ui(input, |ui| {
-        egui::ScrollArea::vertical().id_salt(("filter_results", app.tabs[0].id))
-            .vertical_scroll_offset(offset).show(ui, |ui| ui.set_height(height));
-    });
-    output.textures_delta.clear();
-    let output = filter_frame(&ctx, &mut app, vec![]);
-    assert!(output.shapes.iter().any(|shape| matches!(
-        &shape.shape, egui::Shape::Text(text) if text.galley.job.text.starts_with("    26  hit 25 ")
-    )));
-    app.tabs[0].text.push_str("\nhit appended");
-    let tab = &mut app.tabs[0];
-    tab.filter.scan(&tab.text, "hit", false);
-    assert_eq!(tab.filter.wrap_cache.as_ref().unwrap().offsets.len(), 60);
-    filter_frame(&ctx, &mut app, vec![]);
-    assert_eq!(app.tabs[0].filter.wrap_cache.as_ref().unwrap().offsets.len(), 62);
-    assert_eq!(app.tabs[0].filter.results.last().unwrap().1, "hit appended");
 }
 
 #[test]
@@ -3205,7 +2962,6 @@ fn wrapped_filter_results_allow_double_clicking_continuation_rows() {
 fn preview_wrapped_find_lays_out_only_visible_results() {
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs[0].word_wrap = true;
     app.tabs[0].hidden_chars = true;
     app.tabs[0].filter_open = true;
@@ -3252,7 +3008,6 @@ fn preview_wrapped_find_lays_out_only_visible_results() {
 fn preview_wrapped_find_handles_empty_and_replaced_results() {
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs[0].word_wrap = true;
     app.tabs[0].filter_open = true;
     app.tabs[0].text = format!("first {}\nsecond {}", "x ".repeat(120), "y ".repeat(120)).into();
@@ -3280,7 +3035,6 @@ fn preview_wrapped_find_handles_empty_and_replaced_results() {
 fn preview_wrapped_find_double_clicks_continuation_and_truncates_long_results() {
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs[0].word_wrap = true;
     app.tabs[0].filter_open = true;
     app.tabs[0].text = format!("hit {}\nhit second", "word ".repeat(10000)).into();
@@ -3321,7 +3075,6 @@ fn preview_wrapped_find_double_clicks_continuation_and_truncates_long_results() 
 fn preview_wrapped_find_double_click_navigates_the_editor() {
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs[0].word_wrap = true;
     app.tabs[0].filter_open = true;
     app.tabs[0].text = (0..1000).map(|i| {
@@ -3341,7 +3094,7 @@ fn preview_wrapped_find_double_click_navigates_the_editor() {
     goto_click(&ctx, &mut app, pos);
     let output = goto_frame(&ctx, &mut app, vec![]);
     assert_eq!(app.tabs[0].highlight, Some(900));
-    assert_eq!(app.status.1, 901);
+    assert_eq!((app.tabs[app.active].preview.anchor + 1), 901);
     assert!(output.shapes.iter().any(|shape| matches!(
         &shape.shape, egui::Shape::Text(text) if text.galley.job.text.starts_with("hit target ")
             && text.galley.job.sections.iter().all(|section| section.format.color == Color32::from_rgb(0, 255, 255))
@@ -3352,7 +3105,6 @@ fn preview_wrapped_find_double_click_navigates_the_editor() {
 fn virtual_preview_find_result_highlights_unwrapped_line() {
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs[0].filter_open = true;
     app.tabs[0].text = (0..1000).map(|i| {
         if i == 900 { "hit target".to_owned() } else { format!("other {i}") }
@@ -3389,7 +3141,6 @@ fn preview_wrapped_find_follows_tail_and_rescans_changed_last_result() {
     let mut writer = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs.clear();
     app.open_startup_file(path.clone(), true);
     app.tabs[0].word_wrap = true;
@@ -3429,7 +3180,6 @@ fn preview_wrapped_find_follows_tail_and_rescans_changed_last_result() {
 fn preview_wrapped_find_scrollbar_resize_and_scale_preserve_visible_result() {
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs[0].word_wrap = true;
     app.tabs[0].filter_open = true;
     app.tabs[0].text = (0..10000).map(|i| format!("hit {i:05} {}\n", "wide words ".repeat(i % 5 + 5))).collect::<String>().into();
@@ -3490,7 +3240,7 @@ fn profile_preview_wrapped_find() {
     let mut app = test_app();
     app.open_path(path);
     assert!(app.message.is_none(), "{:?}", app.message);
-    app.virtual_preview = true;
+
     app.tabs[app.active].filter_open = true;
     app.tabs[app.active].filter_text = "response".into();
     let start = Instant::now();
@@ -3574,10 +3324,13 @@ fn double_click_search_result_preserves_horizontal_scroll() {
                 });
                 if let Some(pos) = editor_pos {
                     let text = output.shapes.iter().find_map(|s| match &s.shape {
-                        egui::Shape::Text(t) if t.galley.rows.len() == 100 => Some(t),
+                        egui::Shape::Text(t) if t.galley.job.text.starts_with("line ")
+                            || t.galley.job.text.starts_with("needle ") => Some(t),
                         _ => None,
-                    }).unwrap();
-                    offset = egui::vec2(text.pos.x - pos.x, text.pos.y - pos.y);
+                    });
+                    if let Some(text) = text {
+                        offset.x = text.pos.x - pos.x;
+                    }
                 }
                 output.textures_delta.clear();
                 (output, offset)
@@ -3590,13 +3343,14 @@ fn double_click_search_result_preserves_horizontal_scroll() {
                 };
                 let mut output = ctx.run_ui(input, |ui| {
                     egui::CentralPanel::default().show(ui, |ui| {
-                        egui::ScrollArea::both().id_salt(("scroll", app.tabs[0].id))
+                        egui::ScrollArea::both().id_salt(("virtual_scroll", app.tabs[0].id))
                             .horizontal_scroll_offset(horizontal).show(ui, |ui| ui.set_min_size(egui::vec2(8000.0, 3000.0)));
                     });
                 });
                 output.textures_delta.clear();
             }
             let (output, before) = run(&mut app, vec![]);
+            let first_visible = app.tabs[0].preview.anchor;
             assert!(before.x.is_finite(), "{before:?}");
             if horizontal > 0.0 {
                 assert!(before.x < -20.0, "horizontal scroll was not established: {before:?}");
@@ -3617,7 +3371,7 @@ fn double_click_search_result_preserves_horizontal_scroll() {
             let (output, settled2) = run(&mut app, vec![]);
             assert_eq!(app.tabs[0].highlight, Some(70));
             let text = output.shapes.iter().find_map(|s| match &s.shape {
-                egui::Shape::Text(t) if t.galley.rows.len() == 100 => Some(t),
+                egui::Shape::Text(t) if t.galley.job.text.starts_with("needle ") => Some(t),
                 _ => None,
             }).unwrap();
             assert!(text.galley.job.sections.iter().any(|s| {
@@ -3625,11 +3379,11 @@ fn double_click_search_result_preserves_horizontal_scroll() {
                     && text.galley.job.text[usize::from(s.byte_range.start)..usize::from(s.byte_range.end)].starts_with("needle ")
             }));
             assert!(!output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == Color32::from_rgba_unmultiplied(255, 214, 0, 55))));
-            assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Vec(v) if v.iter().any(|shape| matches!(shape, egui::Shape::Rect(r) if r.fill == HighlightColor::DarkRed.color())))));
+            assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == HighlightColor::DarkRed.color())));
             assert!((after.x - before.x).abs() < 0.1, "{before:?} -> {after:?}");
             assert!((settled.x - before.x).abs() < 0.1, "{before:?} -> {settled:?}");
             assert!((settled2.x - before.x).abs() < 0.1, "{before:?} -> {settled2:?}");
-            assert!(settled2.y < before.y - 100.0, "{before:?} -> {after:?} -> {settled:?} -> {settled2:?}");
+            assert!(app.tabs[0].preview.anchor > first_visible + 10);
         }
     }
 }
@@ -3671,23 +3425,23 @@ fn replace_history_tracks_recent_values_and_selection_does_not_replace() {
     for i in 0..12 {
         app.tabs[0].replace_text = format!("replacement {i}");
         filter_frame(&ctx, &mut app, vec![]);
-        ctx.run_ui(egui::RawInput::default(), |ui| app.replace_all(ui.ctx())).textures_delta.clear();
+        ctx.run_ui(egui::RawInput::default(), |_| app.replace_all()).textures_delta.clear();
     }
     assert_eq!(app.replace_history.len(), 10);
     assert_eq!(app.replace_history[0], "replacement 11");
     assert_eq!(app.replace_history[9], "replacement 2");
     app.tabs[0].replace_text = "replacement 5".into();
-    ctx.run_ui(egui::RawInput::default(), |ui| app.replace_all(ui.ctx())).textures_delta.clear();
+    ctx.run_ui(egui::RawInput::default(), |_| app.replace_all()).textures_delta.clear();
     assert_eq!(app.replace_history[0], "replacement 5");
     assert_eq!(app.replace_history.iter().filter(|s| *s == "replacement 5").count(), 1);
     app.tabs[0].replace_text.clear();
-    ctx.run_ui(egui::RawInput::default(), |ui| app.replace_all(ui.ctx())).textures_delta.clear();
+    ctx.run_ui(egui::RawInput::default(), |_| app.replace_all()).textures_delta.clear();
     app.tabs[0].replace_text = "ignored".into();
     app.tabs[0].filter_text.clear();
-    ctx.run_ui(egui::RawInput::default(), |ui| app.replace_all(ui.ctx())).textures_delta.clear();
+    ctx.run_ui(egui::RawInput::default(), |_| app.replace_all()).textures_delta.clear();
     app.tabs[0].filter_text = "not present".into();
     app.tabs[0].tail = true;
-    ctx.run_ui(egui::RawInput::default(), |ui| app.replace_all(ui.ctx())).textures_delta.clear();
+    ctx.run_ui(egui::RawInput::default(), |_| app.replace_all()).textures_delta.clear();
     assert_eq!(app.replace_history.len(), 10);
     assert!(!app.replace_history.iter().any(|entry| entry == "ignored"));
     app.tabs[0].tail = false;
@@ -3720,39 +3474,6 @@ fn replace_history_tracks_recent_values_and_selection_does_not_replace() {
 }
 
 #[test]
-fn search_highlighting_tracks_color_searches_and_editing() {
-    let ctx = egui::Context::default();
-    let mut app = test_app();
-    app.tabs[0].text = "alpha one\nbeta alpha\nother".into();
-    app.tabs[0].filter_text = "alpha".into();
-    app.apply_search();
-    assert_eq!(app.tabs[0].highlight_color, HighlightColor::DarkGreen);
-    assert_eq!(app.tabs[0].search_highlights.lines.iter().map(|r| r.len()).collect::<Vec<_>>(), vec![1, 1, 0]);
-    let output = frame(&ctx, &mut app, vec![], false);
-    assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Vec(v) if v.iter().filter(|x| matches!(x, egui::Shape::Rect(r) if r.fill == HighlightColor::DarkGreen.color())).count() == 2)));
-    app.tabs[0].highlight_color = HighlightColor::DarkRed;
-    let output = frame(&ctx, &mut app, vec![], false);
-    assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Vec(v) if v.iter().filter(|x| matches!(x, egui::Shape::Rect(r) if r.fill == HighlightColor::DarkRed.color())).count() == 2)));
-    let text = output.shapes.iter().find_map(|s| match &s.shape {
-        egui::Shape::Text(t) if t.galley.job.text.contains("alpha one") => Some(t),
-        _ => None,
-    }).unwrap();
-    assert!(text.galley.job.sections.iter().any(|s| s.format.color == Color32::WHITE && &text.galley.job.text[usize::from(s.byte_range.start)..usize::from(s.byte_range.end)] == "alpha"));
-    app.tabs[0].highlight_color = HighlightColor::DarkGray;
-    let output = frame(&ctx, &mut app, vec![], false);
-    assert!(!output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Vec(v) if v.iter().any(|x| matches!(x, egui::Shape::Rect(r) if r.fill == HighlightColor::DarkRed.color())))));
-    assert!(!output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Vec(v) if v.iter().any(|x| matches!(x, egui::Shape::Rect(r) if r.fill == HighlightColor::DarkGreen.color())))));
-    app.tabs[0].text = "alpha changed\nbeta alpha\nother".into();
-    let tab = &mut app.tabs[0];
-    tab.search_highlights.edited(&tab.text);
-    assert!(app.tabs[0].search_highlights.lines[0].is_empty());
-    assert!(!app.tabs[0].search_highlights.lines[1].is_empty());
-    app.tabs[0].filter_text = "other".into();
-    app.apply_search();
-    assert_eq!(app.tabs[0].search_highlights.lines.iter().map(|r| r.len()).collect::<Vec<_>>(), vec![0, 0, 1]);
-}
-
-#[test]
 fn search_highlighting_handles_unicode_wrap_and_tail_updates() {
     assert_eq!(match_ranges("İx İX", "i\u{307}x", false), vec![0..3, 4..7]);
     assert_eq!(match_ranges("Alpha alpha", "alpha", true), vec![6..11]);
@@ -3760,50 +3481,8 @@ fn search_highlighting_handles_unicode_wrap_and_tail_updates() {
     assert_eq!(match_ranges("abc", "é", false), Vec::new());
     let mut highlights = SearchHighlights::default();
     highlights.search("hit\nother\nhit", "hit", false);
-    highlights.edited("inserted\nhit\nother\nhit");
-    assert_eq!(highlights.lines.iter().map(|r| r.len()).collect::<Vec<_>>(), vec![0, 1, 0, 1]);
-    highlights.edited("inserted\nmodified hit\nother\nhit");
-    assert_eq!(highlights.lines.iter().map(|r| r.len()).collect::<Vec<_>>(), vec![0, 0, 0, 1]);
-    highlights.tailed("inserted\nmodified hit\nother\nhit\nHIT", "hit", false);
-    assert_eq!(highlights.lines.iter().map(|r| r.len()).collect::<Vec<_>>(), vec![0, 0, 0, 1, 1]);
-    let font = FontId::monospace(14.0);
-    let job = search_layout("inserted\nmodified hit\nother\nhit\nHIT", &highlights, None, true, &font, 60.0, false);
-    assert_eq!(job.wrap.max_width, 60.0);
-    assert!(job.sections.iter().any(|s| s.format.color == Color32::WHITE && &job.text[usize::from(s.byte_range.start)..usize::from(s.byte_range.end)] == "HIT"));
-    assert!(job.text.contains("modified·hit"));
-}
-
-#[test]
-fn viewport_decorations_and_status_follow_deep_wrapped_navigation() {
-    for wrap in [false, true] {
-        let ctx = egui::Context::default();
-        ctx.all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
-        let mut app = test_app();
-        let line = format!("é{}\n", "a".repeat(120));
-        app.tabs[0].text = line.repeat(1000).into();
-        app.tabs[0].word_wrap = wrap;
-        app.tabs[0].hidden_chars = true;
-        goto_frame(&ctx, &mut app, vec![]);
-        goto_frame(&ctx, &mut app, vec![]);
-        #[allow(deprecated)]
-        let id = egui::Id::new(("editor", app.tabs[0].id));
-        app.open_goto();
-        app.tabs[0].goto_text = "901".into();
-        let output = goto_frame(&ctx, &mut app, vec![]);
-        goto_click(&ctx, &mut app, find_label(&output, "Go"));
-        let output = goto_frame(&ctx, &mut app, vec![]);
-        assert!(output.shapes.iter().any(|shape| matches!(
-            &shape.shape, egui::Shape::Text(text) if text.galley.job.text == "901"
-        )), "target gutter line must be visible (wrap={wrap})");
-        let mut state = egui::text_edit::TextEditState::load(&ctx, id).unwrap();
-        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(
-            egui::text::CCursor::new(900 * 122 + 2),
-        )));
-        state.store(&ctx, id);
-        ctx.memory_mut(|memory| memory.request_focus(id));
-        goto_frame(&ctx, &mut app, vec![]);
-        assert_eq!(app.status, (1001, 901, 3));
-    }
+    highlights.tailed("hit\nother\nhit\nHIT", "hit", false);
+    assert_eq!(highlights.lines.iter().map(|r| r.len()).collect::<Vec<_>>(), vec![1, 0, 1, 1]);
 }
 
 fn status_frame(ctx: &egui::Context, app: &mut App) -> egui::FullOutput {
@@ -3824,28 +3503,27 @@ fn virtual_status_tracks_logical_caret_position() {
     for wrap in [false, true] {
         let ctx = egui::Context::default();
         let mut app = test_app();
-        app.virtual_preview = true;
         app.tabs[0].word_wrap = wrap;
         app.tabs[0].text = "é\t😀a\nsecond\nlast".into();
-        find_label(&status_frame(&ctx, &mut app), "Lines: 3    Ln: -    Col: -    First visible: 1");
+        find_label(&status_frame(&ctx, &mut app), "Lines: 3    Ln: -    Col: -");
         frame(&ctx, &mut app, vec![], false);
-        find_label(&status_frame(&ctx, &mut app), "Lines: 3    Ln: 1    Col: 1    First visible: 1");
+        find_label(&status_frame(&ctx, &mut app), "Lines: 3    Ln: 1    Col: 1");
         frame(&ctx, &mut app, vec![key_event(Key::ArrowRight, Modifiers::NONE)], false);
         frame(&ctx, &mut app, vec![key_event(Key::ArrowRight, Modifiers::NONE)], false);
-        find_label(&status_frame(&ctx, &mut app), "Lines: 3    Ln: 1    Col: 3    First visible: 1");
+        find_label(&status_frame(&ctx, &mut app), "Lines: 3    Ln: 1    Col: 3");
         frame(&ctx, &mut app, vec![key_event(Key::ArrowRight, Modifiers::SHIFT)], false);
-        find_label(&status_frame(&ctx, &mut app), "Lines: 3    Ln: 1    Col: 4    First visible: 1");
+        find_label(&status_frame(&ctx, &mut app), "Lines: 3    Ln: 1    Col: 4");
         frame(&ctx, &mut app, vec![egui::Event::Text("Ω".into())], false);
-        find_label(&status_frame(&ctx, &mut app), "Lines: 3    Ln: 1    Col: 4    First visible: 1");
+        find_label(&status_frame(&ctx, &mut app), "Lines: 3    Ln: 1    Col: 4");
         frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)], false);
-        find_label(&status_frame(&ctx, &mut app), "Lines: 3    Ln: 1    Col: 4    First visible: 1");
+        find_label(&status_frame(&ctx, &mut app), "Lines: 3    Ln: 1    Col: 4");
         frame(&ctx, &mut app, vec![key_event(Key::End, Modifiers::COMMAND)], false);
-        find_label(&status_frame(&ctx, &mut app), "Lines: 3    Ln: 3    Col: 5    First visible: 1");
+        find_label(&status_frame(&ctx, &mut app), "Lines: 3    Ln: 3    Col: 5");
         let revision = app.tabs[0].text.revision();
         app.tabs[0].preview.selection.move_to_line(revision, 1);
-        find_label(&status_frame(&ctx, &mut app), "Lines: 3    Ln: 2    Col: 1    First visible: 1");
+        find_label(&status_frame(&ctx, &mut app), "Lines: 3    Ln: 2    Col: 1");
         app.tabs[0].text = "replacement".into();
-        find_label(&status_frame(&ctx, &mut app), "Lines: 1    Ln: -    Col: -    First visible: 1");
+        find_label(&status_frame(&ctx, &mut app), "Lines: 1    Ln: -    Col: -");
     }
 }
 
@@ -3853,7 +3531,6 @@ fn virtual_status_tracks_logical_caret_position() {
 fn virtual_status_tracks_primary_rectangular_caret_and_tab() {
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs[0].text = "abcdef\nabcdef".into();
     let output = frame(&ctx, &mut app, vec![], false);
     let rows = output.shapes.iter().filter_map(|shape| match &shape.shape {
@@ -3865,27 +3542,26 @@ fn virtual_status_tracks_primary_rectangular_caret_and_tab() {
         rows[line].pos + egui::vec2(row.glyphs[glyph].pos.x, row.rect().center().y)
     };
     select_virtual_rectangle(&ctx, &mut app, point(1, 4), point(0, 1));
-    find_label(&status_frame(&ctx, &mut app), "Lines: 2    Ln: 1    Col: 2    First visible: 1");
+    find_label(&status_frame(&ctx, &mut app), "Lines: 2    Ln: 1    Col: 2");
     frame(&ctx, &mut app, vec![egui::Event::Text("Z".into())], false);
-    find_label(&status_frame(&ctx, &mut app), "Lines: 2    Ln: 1    Col: 3    First visible: 1");
+    find_label(&status_frame(&ctx, &mut app), "Lines: 2    Ln: 1    Col: 3");
     app.new_tab(None, "other".into(), false, 0);
-    find_label(&status_frame(&ctx, &mut app), "Lines: 1    Ln: -    Col: -    First visible: 1");
+    find_label(&status_frame(&ctx, &mut app), "Lines: 1    Ln: -    Col: -");
     frame(&ctx, &mut app, vec![], false);
-    find_label(&status_frame(&ctx, &mut app), "Lines: 1    Ln: 1    Col: 1    First visible: 1");
+    find_label(&status_frame(&ctx, &mut app), "Lines: 1    Ln: 1    Col: 1");
     app.active = 0;
     frame(&ctx, &mut app, vec![], false);
-    find_label(&status_frame(&ctx, &mut app), "Lines: 2    Ln: 1    Col: 3    First visible: 1");
+    find_label(&status_frame(&ctx, &mut app), "Lines: 2    Ln: 1    Col: 3");
 }
 
 #[test]
 fn virtual_status_counts_full_long_unicode_line() {
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs[0].text = "é".repeat(12_000).into();
     frame(&ctx, &mut app, vec![], false);
     frame(&ctx, &mut app, vec![key_event(Key::A, Modifiers::COMMAND)], false);
-    find_label(&status_frame(&ctx, &mut app), "Lines: 1    Ln: 1    Col: 12001    First visible: 1");
+    find_label(&status_frame(&ctx, &mut app), "Lines: 1    Ln: 1    Col: 12001");
 }
 
 #[test]
@@ -3894,15 +3570,13 @@ fn virtual_status_uses_logical_columns_and_keeps_caret_when_scrolling() {
         let ctx = egui::Context::default();
         ctx.all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
         let mut app = test_app();
-        app.virtual_preview = true;
         app.tabs[0].word_wrap = wrap;
         app.tabs[0].text = format!("{}\n{}", "a".repeat(200), "other\n".repeat(999)).into();
         frame(&ctx, &mut app, vec![], false);
         for _ in 0..120 {
             frame(&ctx, &mut app, vec![key_event(Key::ArrowRight, Modifiers::NONE)], false);
         }
-        let first = app.tabs[0].preview.anchor + 1;
-        find_label(&status_frame(&ctx, &mut app), &format!("Lines: 1001    Ln: 1    Col: 121    First visible: {first}"));
+        find_label(&status_frame(&ctx, &mut app), "Lines: 1001    Ln: 1    Col: 121");
         frame(&ctx, &mut app, vec![
             egui::Event::PointerMoved(egui::pos2(300.0, 200.0)),
             egui::Event::MouseWheel {
@@ -3916,7 +3590,7 @@ fn virtual_status_uses_logical_columns_and_keeps_caret_when_scrolling() {
         for _ in 0..5 { frame(&ctx, &mut app, vec![], false); }
         let first = app.tabs[0].preview.anchor + 1;
         assert!(first > 1, "wrap={wrap}");
-        find_label(&status_frame(&ctx, &mut app), &format!("Lines: 1001    Ln: 1    Col: 121    First visible: {first}"));
+        find_label(&status_frame(&ctx, &mut app), "Lines: 1001    Ln: 1    Col: 121");
     }
 }
 
@@ -3927,13 +3601,8 @@ fn viewport_gutter_tracks_mouse_wheel_scroll() {
     let mut app = test_app();
     app.tabs[0].text = (0..1000).map(|i| format!("row {i:04}\n")).collect::<String>().into();
     goto_frame(&ctx, &mut app, vec![]);
-    let text_y = |output: &egui::FullOutput| {
-        output.shapes.iter().find_map(|shape| match &shape.shape {
-            egui::Shape::Text(text) if text.galley.job.text.starts_with("row 0000") => Some(text.pos.y),
-            _ => None,
-        }).unwrap()
-    };
-    let before = text_y(&goto_frame(&ctx, &mut app, vec![]));
+    goto_frame(&ctx, &mut app, vec![]);
+    let before = app.tabs[0].preview.anchor;
     goto_frame(&ctx, &mut app, vec![
         egui::Event::PointerMoved(egui::pos2(200.0, 200.0)),
         egui::Event::MouseWheel {
@@ -3952,32 +3621,13 @@ fn viewport_gutter_tracks_mouse_wheel_scroll() {
         },
     ]);
     let output = goto_frame(&ctx, &mut app, vec![]);
-    assert!(text_y(&output) < before);
-    assert!(output.shapes.iter().any(|shape| matches!(
-        &shape.shape, egui::Shape::Text(text) if text.galley.job.text == "20"
-    )));
-}
-
-#[test]
-fn selected_search_line_uses_color_text_without_overriding_other_matches() {
-    let mut highlights = SearchHighlights::default();
-    let text = "hit first\nhit second\nother";
-    highlights.search(text, "hit", false);
-    for hidden in [false, true] {
-        for width in [60.0, f32::INFINITY] {
-            let job = search_layout(text, &highlights, Some(1), hidden, &FontId::monospace(14.0), width, false);
-            let sections: Vec<_> = job.sections.iter().map(|s| (
-                s.format.color,
-                &job.text[usize::from(s.byte_range.start)..usize::from(s.byte_range.end)],
-            )).collect();
-            assert!(sections.iter().any(|(color, text)| *color == Color32::WHITE && *text == "hit"));
-            assert!(sections.iter().any(|(color, text)| *color == Color32::from_rgb(0, 255, 255) && text.starts_with("hit")));
-            assert!(!sections.iter().any(|(color, text)| *color == Color32::WHITE && text.contains("second")));
-        }
-    }
-    highlights.active = false;
-    let job = search_layout(text, &highlights, Some(1), false, &FontId::monospace(14.0), f32::INFINITY, false);
-    assert!(job.sections.iter().any(|s| s.format.color == Color32::from_rgb(0, 255, 255)));
+    let first = app.tabs[0].preview.anchor;
+    assert!(first > before);
+    let y = |label: &str| output.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.job.text == label => Some(text.pos.y),
+        _ => None,
+    }).unwrap();
+    assert!((y(&format!("row {first:04}")) - y(&(first + 1).to_string())).abs() < 1.0);
 }
 
 #[test]
@@ -4029,30 +3679,6 @@ fn highlight_color_selector_changes_current_matches() {
 }
 
 #[test]
-fn actual_editor_edits_clear_only_the_edited_line_highlight() {
-    let ctx = egui::Context::default();
-    let mut app = test_app();
-    app.tabs[0].text = "hit\nhit\nhit".into();
-    app.tabs[0].filter_text = "hit".into();
-    app.apply_search();
-    frame(&ctx, &mut app, vec![], false);
-    #[allow(deprecated)]
-    let id = egui::Id::new(("editor", app.tabs[0].id));
-    let mut state = egui::text_edit::TextEditState::load(&ctx, id).unwrap();
-    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(5))));
-    state.store(&ctx, id);
-    frame(&ctx, &mut app, vec![egui::Event::Text("x".into())], false);
-    assert_eq!(app.tabs[0].search_highlights.lines.iter().map(|r| r.len()).collect::<Vec<_>>(), vec![1, 0, 1]);
-    app.virtual_preview = true;
-    let output = frame(&ctx, &mut app, vec![], false);
-    let hits = output.shapes.iter().filter(|shape| matches!(
-        &shape.shape, egui::Shape::Text(text) if text.galley.job.text == "hit"
-            && text.galley.job.sections.iter().any(|section| section.format.color == Color32::WHITE)
-    )).count();
-    assert_eq!(hits, 2, "unchanged lines remain highlighted in preview");
-}
-
-#[test]
 fn tail_poll_highlights_appended_matches() {
     let path = std::env::temp_dir().join(format!(
         "rusted-highlight-{}-{}.txt", std::process::id(),
@@ -4079,63 +3705,56 @@ fn tail_keeps_latest_line_visible_after_repeated_appends() {
         "rusted-tail-follow-{}-{}.txt", std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
     ));
-    for virtual_preview in [false, true] {
-        for wrap in [false, true] {
-            std::fs::write(&path, (0..100).map(|i| format!("row {i:04}\n")).collect::<String>()).unwrap();
-            let mut writer = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
-            let ctx = egui::Context::default();
-            let mut app = test_app();
-            app.tabs.clear();
-            app.virtual_preview = virtual_preview;
-            app.open_startup_file(path.clone(), true);
-            app.tabs[0].word_wrap = wrap;
-            let mut time = 0.0;
-            let mut draw = |app: &mut App, latest: &str, events: Vec<egui::Event>| {
-                time += 1.0 / 60.0;
-                let input = egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
-                    time: Some(time),
-                    events,
-                    ..Default::default()
-                };
-                let mut output = ctx.run_ui(input, |ui| app.editor_ui(ui));
-                let latest_rect = output.shapes.iter().find_map(|shape| match &shape.shape {
-                    egui::Shape::Text(text) if virtual_preview && text.galley.job.text == latest => {
-                        Some((text.pos.y, text.pos.y + text.galley.rect.bottom(), shape.clip_rect))
-                    }
-                    egui::Shape::Text(text) if !virtual_preview && text.galley.job.text.ends_with(&format!("{latest}\n")) => {
-                        let row = &text.galley.rows[text.galley.rows.len() - 2];
-                        Some((text.pos.y + row.rect().top(), text.pos.y + row.rect().bottom(), shape.clip_rect))
-                    }
-                    _ => None,
-                });
-                output.textures_delta.clear();
-                latest_rect
+    for wrap in [false, true] {
+        std::fs::write(&path, (0..100).map(|i| format!("row {i:04}\n")).collect::<String>()).unwrap();
+        let mut writer = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.tabs.clear();
+        app.open_startup_file(path.clone(), true);
+        app.tabs[0].word_wrap = wrap;
+        let mut time = 0.0;
+        let mut draw = |app: &mut App, latest: &str, events: Vec<egui::Event>| {
+            time += 1.0 / 60.0;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
             };
-            for _ in 0..30 { draw(&mut app, "row 0099", vec![]); }
-            for n in 0..3 {
-                let latest = format!("tail {n}");
-                if n == 2 {
-                    for i in 0..100 { writeln!(writer, "extra {i}").unwrap(); }
+            let mut output = ctx.run_ui(input, |ui| app.editor_ui(ui));
+            let latest_rect = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == latest => {
+                    Some((text.pos.y, text.pos.y + text.galley.rect.bottom(), shape.clip_rect))
                 }
-                writeln!(writer, "{latest}").unwrap();
-                app.update_filter(true);
-                let mut first_bottom = None;
-                for step in 0..30 {
-                    let rect = draw(&mut app, &latest, vec![]);
-                    if step >= 2 {
-                        let (top, bottom, clip) = rect.unwrap_or_else(|| panic!(
-                            "latest line must be rendered: virtual={virtual_preview} wrap={wrap} append={n} frame={step} first={}",
-                            app.status.1,
-                        ));
-                        assert!(top >= clip.top() - 1.0 && bottom <= clip.bottom() + 1.0,
-                            "virtual={virtual_preview} wrap={wrap} append={n} frame={step}: {top}..{bottom} clip={clip:?}");
-                        assert!(clip.bottom() - bottom <= 25.0,
-                            "virtual={virtual_preview} wrap={wrap} append={n} frame={step}: last line is not at the bottom");
-                        let initial = *first_bottom.get_or_insert(bottom);
-                        assert!((bottom - initial).abs() <= 2.0,
-                            "virtual={virtual_preview} wrap={wrap} append={n} frame={step}: bottom drifted {initial} -> {bottom}");
-                    }
+                _ => None,
+            });
+            output.textures_delta.clear();
+            latest_rect
+        };
+        for _ in 0..30 { draw(&mut app, "row 0099", vec![]); }
+        for n in 0..3 {
+            let latest = format!("tail {n}");
+            if n == 2 {
+                for i in 0..100 { writeln!(writer, "extra {i}").unwrap(); }
+            }
+            writeln!(writer, "{latest}").unwrap();
+            app.update_filter(true);
+            let mut first_bottom = None;
+            for step in 0..30 {
+                let rect = draw(&mut app, &latest, vec![]);
+                if step >= 2 {
+                    let (top, bottom, clip) = rect.unwrap_or_else(|| panic!(
+                        "latest line must be rendered: wrap={wrap} append={n} frame={step} first={}",
+                        (app.tabs[app.active].preview.anchor + 1),
+                    ));
+                    assert!(top >= clip.top() - 1.0 && bottom <= clip.bottom() + 1.0,
+                        "wrap={wrap} append={n} frame={step}: {top}..{bottom} clip={clip:?}");
+                    assert!(clip.bottom() - bottom <= 25.0,
+                        "wrap={wrap} append={n} frame={step}: last line is not at the bottom");
+                    let initial = *first_bottom.get_or_insert(bottom);
+                    assert!((bottom - initial).abs() <= 2.0,
+                        "wrap={wrap} append={n} frame={step}: bottom drifted {initial} -> {bottom}");
                 }
             }
         }
@@ -4145,132 +3764,123 @@ fn tail_keeps_latest_line_visible_after_repeated_appends() {
 
 #[test]
 fn tail_stops_when_main_editor_is_scrolled() {
-    for virtual_preview in [false, true] {
-        for wrap in [false, true] {
-            for input in ["wheel", "scrollbar", "page", "arrow", "document", "document-arrow"] {
-                let ctx = egui::Context::default();
-                let mut app = test_app();
-                app.virtual_preview = virtual_preview;
-                app.tabs[0].word_wrap = wrap;
-                app.tabs[0].text = (0..1000).map(|i| format!("row {i:04}\n")).collect::<String>().into();
-                app.tabs[0].tail = true;
-                app.tabs[0].scroll_to_end = true;
-                app.new_tab(None, "other".into(), false, 0);
-                app.tabs[1].tail = true;
-                app.active = 0;
-                frame(&ctx, &mut app, vec![], false);
-                frame(&ctx, &mut app, vec![], false);
-                assert!(app.tabs[0].tail);
-                match input {
-                    "wheel" => {
-                        frame(&ctx, &mut app, vec![
-                            egui::Event::PointerMoved(egui::pos2(200.0, 200.0)),
-                            egui::Event::MouseWheel {
-                                unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, 180.0),
-                                phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel,
-                                modifiers: Modifiers::NONE,
-                            },
-                        ], false);
-                    }
-                    "scrollbar" => {
-                        let pos = egui::pos2(795.0, 450.0);
-                        frame(&ctx, &mut app, vec![
-                            egui::Event::PointerMoved(pos),
-                            egui::Event::PointerButton {
-                                pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE,
-                            },
-                        ], false);
-                    }
-                    "page" => {
-                        frame(&ctx, &mut app, vec![key_event(Key::PageUp, Modifiers::NONE)], false);
-                    }
-                    "arrow" => {
-                        frame(&ctx, &mut app, vec![key_event(Key::ArrowUp, Modifiers::NONE)], false);
-                    }
-                    "document" => {
-                        frame(&ctx, &mut app, vec![key_event(Key::Home, Modifiers::COMMAND)], false);
-                    }
-                    "document-arrow" => {
-                        frame(&ctx, &mut app, vec![key_event(Key::ArrowUp, Modifiers::COMMAND)], false);
-                    }
-                    _ => unreachable!(),
+    for wrap in [false, true] {
+        for input in ["wheel", "scrollbar", "page", "arrow", "document", "document-arrow"] {
+            let ctx = egui::Context::default();
+            let mut app = test_app();
+            app.tabs[0].word_wrap = wrap;
+            app.tabs[0].text = (0..1000).map(|i| format!("row {i:04}\n")).collect::<String>().into();
+            app.tabs[0].tail = true;
+            app.tabs[0].scroll_to_end = true;
+            app.new_tab(None, "other".into(), false, 0);
+            app.tabs[1].tail = true;
+            app.active = 0;
+            frame(&ctx, &mut app, vec![], false);
+            frame(&ctx, &mut app, vec![], false);
+            assert!(app.tabs[0].tail);
+            match input {
+                "wheel" => {
+                    frame(&ctx, &mut app, vec![
+                        egui::Event::PointerMoved(egui::pos2(200.0, 200.0)),
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, 180.0),
+                            phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ], false);
                 }
-                assert!(!app.tabs[0].tail, "virtual={virtual_preview} wrap={wrap} input={input}");
-                assert!(app.tabs[1].tail, "scrolling must not stop another tab");
+                "scrollbar" => {
+                    let pos = egui::pos2(795.0, 450.0);
+                    frame(&ctx, &mut app, vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE,
+                        },
+                    ], false);
+                }
+                "page" => {
+                    frame(&ctx, &mut app, vec![key_event(Key::PageUp, Modifiers::NONE)], false);
+                }
+                "arrow" => {
+                    frame(&ctx, &mut app, vec![key_event(Key::ArrowUp, Modifiers::NONE)], false);
+                }
+                "document" => {
+                    frame(&ctx, &mut app, vec![key_event(Key::Home, Modifiers::COMMAND)], false);
+                }
+                "document-arrow" => {
+                    frame(&ctx, &mut app, vec![key_event(Key::ArrowUp, Modifiers::COMMAND)], false);
+                }
+                _ => unreachable!(),
             }
-        }
+            assert!(!app.tabs[0].tail, "wrap={wrap} input={input}");
+            assert!(app.tabs[1].tail, "scrolling must not stop another tab");
     }
+}
 }
 
 #[test]
 fn tail_stops_when_horizontal_scrollbar_is_used() {
-    for virtual_preview in [false, true] {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.tabs[0].text = format!("{}\n", "wide text ".repeat(200)).into();
+    app.tabs[0].tail = true;
+    frame(&ctx, &mut app, vec![], false);
+    frame(&ctx, &mut app, vec![], false);
+    let pos = egui::pos2(300.0, 595.0);
+    frame(&ctx, &mut app, vec![
+        egui::Event::PointerMoved(pos),
+        egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE,
+        },
+    ], false);
+    assert!(!app.tabs[0].tail);
+}
+
+#[test]
+fn tail_stays_enabled_when_editor_is_clicked_or_ignores_non_scroll_wheel_events() {
+    for wrap in [false, true] {
         let ctx = egui::Context::default();
         let mut app = test_app();
-        app.virtual_preview = virtual_preview;
-        app.tabs[0].text = format!("{}\n", "wide text ".repeat(200)).into();
+        app.tabs[0].word_wrap = wrap;
         app.tabs[0].tail = true;
         frame(&ctx, &mut app, vec![], false);
-        frame(&ctx, &mut app, vec![], false);
-        let pos = egui::pos2(300.0, 595.0);
+        let pos = egui::pos2(200.0, 100.0);
         frame(&ctx, &mut app, vec![
             egui::Event::PointerMoved(pos),
             egui::Event::PointerButton {
                 pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE,
             },
         ], false);
-        assert!(!app.tabs[0].tail, "virtual={virtual_preview}");
-    }
+        assert!(app.tabs[0].tail, "click must not stop tailing");
+        frame(&ctx, &mut app, vec![egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE,
+        }], false);
+        frame(&ctx, &mut app, vec![
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point, delta: egui::Vec2::ZERO,
+                phase: egui::TouchPhase::Start, source: egui::MouseWheelSource::Wheel,
+                modifiers: Modifiers::NONE,
+            },
+        ], false);
+        assert!(app.tabs[0].tail, "zero-delta wheel must not stop tailing");
+        frame(&ctx, &mut app, vec![
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, 100.0),
+                phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel,
+                modifiers: Modifiers::COMMAND,
+            },
+        ], false);
+        assert!(app.tabs[0].tail, "zoom must not stop tailing");
+        frame(&ctx, &mut app, vec![
+            egui::Event::PointerMoved(egui::pos2(900.0, 200.0)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, 100.0),
+                phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel,
+                modifiers: Modifiers::NONE,
+            },
+        ], false);
+        assert!(app.tabs[0].tail, "scrolling outside the editor must not stop tailing");
 }
-
-#[test]
-fn tail_stays_enabled_when_editor_is_clicked_or_ignores_non_scroll_wheel_events() {
-    for virtual_preview in [false, true] {
-        for wrap in [false, true] {
-            let ctx = egui::Context::default();
-            let mut app = test_app();
-            app.virtual_preview = virtual_preview;
-            app.tabs[0].word_wrap = wrap;
-            app.tabs[0].tail = true;
-            frame(&ctx, &mut app, vec![], false);
-            let pos = egui::pos2(200.0, 100.0);
-            frame(&ctx, &mut app, vec![
-                egui::Event::PointerMoved(pos),
-                egui::Event::PointerButton {
-                    pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE,
-                },
-            ], false);
-            assert!(app.tabs[0].tail, "click must not stop tailing");
-            frame(&ctx, &mut app, vec![egui::Event::PointerButton {
-                pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE,
-            }], false);
-            frame(&ctx, &mut app, vec![
-                egui::Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point, delta: egui::Vec2::ZERO,
-                    phase: egui::TouchPhase::Start, source: egui::MouseWheelSource::Wheel,
-                    modifiers: Modifiers::NONE,
-                },
-            ], false);
-            assert!(app.tabs[0].tail, "zero-delta wheel must not stop tailing");
-            frame(&ctx, &mut app, vec![
-                egui::Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, 100.0),
-                    phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel,
-                    modifiers: Modifiers::COMMAND,
-                },
-            ], false);
-            assert!(app.tabs[0].tail, "zoom must not stop tailing");
-            frame(&ctx, &mut app, vec![
-                egui::Event::PointerMoved(egui::pos2(900.0, 200.0)),
-                egui::Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, 100.0),
-                    phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel,
-                    modifiers: Modifiers::NONE,
-                },
-            ], false);
-            assert!(app.tabs[0].tail, "scrolling outside the editor must not stop tailing");
-        }
-    }
 }
 
 #[test]
@@ -4284,7 +3894,6 @@ fn scrolling_stops_tail_polls_until_tail_is_reenabled() {
     let mut writer = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs.clear();
     app.open_startup_file(path.clone(), true);
     frame(&ctx, &mut app, vec![], false);
@@ -4333,7 +3942,7 @@ fn tail_scrolls_to_bottom_left_when_enabled_and_when_file_grows() {
             };
             let mut output = ctx.run_ui(input, |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    egui::ScrollArea::both().id_salt(("scroll", app.tabs[0].id))
+                    egui::ScrollArea::both().id_salt(("virtual_scroll", app.tabs[0].id))
                         .horizontal_scroll_offset(horizontal).show(ui, |ui| ui.set_min_size(egui::vec2(8000.0, 3000.0)));
                 });
             });
@@ -4350,39 +3959,39 @@ fn tail_scrolls_to_bottom_left_when_enabled_and_when_file_grows() {
                         app.editor_ui(ui);
                     });
                 });
-                let text = output.shapes.iter().find_map(|s| match &s.shape {
-                    egui::Shape::Text(t) if t.galley.job.text.starts_with("line 0 ") => Some(t),
+                let text_x = output.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.job.text.starts_with("line ")
+                        || t.galley.job.text.starts_with("last ") => Some(t.pos.x),
                     _ => None,
-                }).unwrap();
+                });
                 let final_line = (app.tabs[0].text.bytes().filter(|&b| b == b'\n').count() + 1).to_string();
                 let gutter = output.shapes.iter().find_map(|s| match &s.shape {
                     egui::Shape::Text(t) if t.galley.job.text == final_line => Some(t.pos.y),
                     _ => None,
                 });
-                let (x, bottom) = (text.pos.x, text.pos.y + text.galley.rect.bottom());
                 output.textures_delta.clear();
-                (x, bottom, area, gutter)
+                (text_x.expect("visible text exists"), area, gutter)
             };
-            let (before_x, before_bottom, _, _) = run(&mut app);
+            let (before_x, _, before_gutter) = run(&mut app);
             app.toggle_tail();
             assert!(app.tabs[0].tail);
             run(&mut app);
-            let (after_x, after_bottom, area, gutter) = run(&mut app);
+            let (after_x, area, gutter) = run(&mut app);
             if horizontal == 0.0 {
                 assert!((after_x - before_x).abs() < 0.1, "{before_x} -> {after_x}");
             } else {
                 assert!(after_x > before_x + 100.0, "{before_x} -> {after_x}");
             }
-            assert!(before_bottom > area.bottom() + 100.0);
-            assert!(gutter.is_some_and(|y| y >= area.bottom() - font_size * 3.0 && y <= area.bottom()), "{after_bottom} {area:?} {gutter:?}");
+            assert!(before_gutter.is_none());
+            assert!(gutter.is_some_and(|y| y >= area.bottom() - font_size * 3.0 && y <= area.bottom()), "{area:?} {gutter:?}");
             let appended = format!("{initial}last {long}\n");
             std::fs::write(&path, &appended).unwrap();
             app.update_filter(true);
             assert!(app.tabs[0].scroll_to_end);
             run(&mut app);
-            let (tail_x, tail_bottom, area, gutter) = run(&mut app);
+            let (tail_x, area, gutter) = run(&mut app);
             assert!((tail_x - after_x).abs() < 0.1);
-            assert!(gutter.is_some_and(|y| y >= area.bottom() - font_size * 3.0 && y <= area.bottom()), "{tail_bottom} {area:?} {gutter:?}");
+            assert!(gutter.is_some_and(|y| y >= area.bottom() - font_size * 3.0 && y <= area.bottom()), "{area:?} {gutter:?}");
             std::fs::write(&path, &initial).unwrap();
         }
     }
@@ -4396,7 +4005,7 @@ fn tail_editor_stays_read_only_when_clicked_and_typed() {
     app.tabs[0].tail = true;
     let output = frame(&ctx, &mut app, vec![], false);
     let text = output.shapes.iter().find_map(|s| match &s.shape {
-        egui::Shape::Text(t) if t.galley.rows.len() == 4 => Some(t),
+        egui::Shape::Text(t) if t.galley.job.text == "abcdefghij" => Some(t),
         _ => None,
     }).unwrap();
     let pos = text.pos + text.galley.rows[0].rect().center().to_vec2();
@@ -4447,7 +4056,7 @@ fn about_dialog_shows_description_designer_and_command_line_usage() {
     let output = toolbar_frame(&ctx, &mut app, vec![]);
     for label in [
         concat!("Version ", env!("RUSTED_VERSION")),
-        "A lightweight text editor with search, filtering, and file tailing.",
+        "A lightweight text editor with search, filtering, and tailing.",
         "Designed by Peter Horsley",
         "RustEd.exe [-t] [file]",
         "file: Optional file to open.",
@@ -4490,6 +4099,77 @@ fn about_dialog_stays_centered_when_window_resizes() {
         let rect = ctx.memory(|memory| memory.area_rect(egui::Id::unique("about_dialog"))).unwrap();
         assert!(rect.center().distance(egui::pos2(size.x / 2.0, size.y / 2.0)) < 1.0, "{rect:?}");
     }
+}
+
+#[test]
+fn about_dialog_lists_shortcuts_and_total_commander_instructions() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.about_open = true;
+    let mut output = egui::FullOutput::default();
+    for _ in 0..3 {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+        output = ctx.run_ui(input, |ui| app.about_ui(ui.ctx()));
+        output.textures_delta.clear();
+    }
+    for label in [
+        "Alt + drag: Select a rectangular block.",
+        "Ctrl + mouse wheel: Zoom editor text.",
+        "Ctrl++ / Ctrl+- / Ctrl+0: Zoom in / out / reset the whole UI.",
+        "Ctrl+S: Save current document.",
+        "Ctrl+Q: Quit.",
+        "Ctrl+W: Close current document.",
+        "Ctrl+D: Toggle word wrap.",
+        "Ctrl+Tab / Ctrl+Shift+Tab: Next / previous tab.",
+        "Ctrl+F: Find / Replace.",
+    ] {
+        find_label(&output, label);
+    }
+    let rect = ctx.memory(|memory| memory.area_rect(egui::Id::unique("about_dialog"))).unwrap();
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+        events: vec![
+            egui::Event::PointerMoved(rect.center()),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -2000.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+        ..Default::default()
+    };
+    output = ctx.run_ui(input, |ui| app.about_ui(ui.ctx()));
+    output.textures_delta.clear();
+    for _ in 0..5 {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+        output = ctx.run_ui(input, |ui| app.about_ui(ui.ctx()));
+        output.textures_delta.clear();
+    }
+    for label in [
+        "Ctrl+T: Toggle tail.",
+        "Ctrl+E: Toggle hidden characters.",
+        "F5 / Ctrl+R: Reload file.",
+        "Ctrl+G: Go to line.",
+        "The goals of RustEd are usability and speed. RustEd never prompts to save when closing a file or quitting: unsaved changes are discarded. Use Ctrl+S to save your changes whenever needed.",
+        "Total Commander website",
+        "In Total Commander, open Configuration > Options > Edit/View and set Editor for F4 to the path of RustEd.exe. Select a file and press F4 to open it in RustEd.",
+        "For tailing, add a button in Configuration > Change button bar: set Command to RustEd.exe and Parameters to -t \"%P%N\". Place the cursor on a file and click the button.",
+    ] {
+        find_label(&output, label);
+    }
+    assert!(output.shapes.iter().any(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.job.text == "Total Commander website" =>
+            shape.clip_rect.contains(text.pos + text.galley.rect.center().to_vec2()),
+        _ => false,
+    }));
 }
 
 fn goto_frame(ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>) -> egui::FullOutput {
@@ -4539,11 +4219,10 @@ fn replace_matches_handles_case_unicode_empty_and_nonoverlapping_matches() {
 
 #[test]
 fn replace_all_keyboard_activation_keeps_focus_without_inserting_space() {
-    for (virtual_preview, wrap) in [(false, false), (true, false), (true, true)] {
+    for wrap in [false, true] {
         for (key, split_text_event) in [(Key::Space, false), (Key::Space, true), (Key::Enter, false)] {
             let ctx = egui::Context::default();
             let mut app = test_app();
-            app.virtual_preview = virtual_preview;
             app.tabs[0].word_wrap = wrap;
             app.tabs[0].text = "foo foo".into();
             app.tabs[0].filter_open = true;
@@ -4576,7 +4255,7 @@ fn replace_all_keyboard_activation_keeps_focus_without_inserting_space() {
             if split_text_event {
                 goto_frame(&ctx, &mut app, vec![egui::Event::Text(" ".into())]);
             }
-            assert_eq!(app.tabs[0].text, "bar bar", "virtual={virtual_preview}, wrap={wrap}, key={key:?}, split={split_text_event}");
+            assert_eq!(app.tabs[0].text, "bar bar", "wrap={wrap}, key={key:?}, split={split_text_event}");
             assert!(ctx.memory(|memory| memory.has_focus(button_id)), "Replace all should retain keyboard focus");
             goto_frame(&ctx, &mut app, vec![]);
             goto_click(&ctx, &mut app, egui::pos2(200.0, 100.0));
@@ -4591,10 +4270,9 @@ fn replace_all_keyboard_activation_keeps_focus_without_inserting_space() {
 
 #[test]
 fn replace_all_ui_updates_active_tab_results_and_supports_undo_redo() {
-    for (virtual_preview, wrap) in [(false, false), (true, false), (true, true)] {
+    for wrap in [false, true] {
         let ctx = egui::Context::default();
         let mut app = test_app();
-        app.virtual_preview = virtual_preview;
         app.tabs.clear();
         app.new_tab(Some(PathBuf::from("test.txt")), "foo FOO\nfoo\nother".into(), false, 0);
         app.tabs[0].word_wrap = wrap;
@@ -4628,10 +4306,9 @@ fn replace_all_ui_updates_active_tab_results_and_supports_undo_redo() {
 
 #[test]
 fn replace_all_respects_tail_noops_case_and_per_tab_input() {
-    for (virtual_preview, wrap) in [(false, false), (true, false), (true, true)] {
+    for wrap in [false, true] {
         let ctx = egui::Context::default();
         let mut app = test_app();
-        app.virtual_preview = virtual_preview;
         app.tabs[0].word_wrap = wrap;
         app.tabs[0].text = "Foo foo".into();
         app.tabs[0].saved_text = app.tabs[0].text.clone();
@@ -4673,7 +4350,6 @@ fn virtual_replace_all_preserves_edit_history_and_replaces_hidden_long_line_text
     for wrap in [false, true] {
         let ctx = egui::Context::default();
         let mut app = test_app();
-        app.virtual_preview = true;
         app.tabs[0].word_wrap = wrap;
         let original = format!("é foo\n{}FOO\n", "x".repeat(10_300));
         app.tabs[0].text = original.clone().into();
@@ -4710,13 +4386,12 @@ fn virtual_replace_all_preserves_edit_history_and_replaces_hidden_long_line_text
 fn virtual_replace_all_preserves_unicode_cursor_and_restores_selection_on_undo() {
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs[0].text = "éfoo\nlast".into();
     app.tabs[0].filter_text = "foo".into();
     app.tabs[0].replace_text = "bar".into();
     frame(&ctx, &mut app, vec![], false);
     frame(&ctx, &mut app, vec![key_event(Key::ArrowRight, Modifiers::SHIFT)], false);
-    ctx.run_ui(egui::RawInput::default(), |ui| app.replace_all(ui.ctx())).textures_delta.clear();
+    ctx.run_ui(egui::RawInput::default(), |_| app.replace_all()).textures_delta.clear();
     assert_eq!(app.tabs[0].text, "ébar\nlast");
     frame(&ctx, &mut app, vec![], false);
     frame(&ctx, &mut app, vec![egui::Event::Text("!".into())], false);
@@ -4829,14 +4504,14 @@ fn goto_line_preserves_horizontal_scroll_and_search_highlight() {
         egui::Panel::top("test_menu").show(ui, |ui| app.menu_bar(ui));
         egui::Panel::bottom("test_status").show(ui, |ui| { ui.label("Status"); });
         egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::both().id_salt(("scroll", app.tabs[0].id))
+            egui::ScrollArea::both().id_salt(("virtual_scroll", app.tabs[0].id))
                 .horizontal_scroll_offset(120.0).show(ui, |ui| ui.set_min_size(egui::vec2(8000.0, 3000.0)));
         });
     });
     output.textures_delta.clear();
     let output = goto_frame(&ctx, &mut app, vec![]);
     let text_x = |output: &egui::FullOutput| output.shapes.iter().find_map(|s| match &s.shape {
-        egui::Shape::Text(t) if t.galley.job.text.starts_with("line 0 ") => Some(t.pos.x),
+        egui::Shape::Text(t) if t.galley.job.text.starts_with("line ") => Some(t.pos.x),
         _ => None,
     }).unwrap();
     let before = text_x(&output);
@@ -4864,6 +4539,70 @@ fn tab_frame(ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>) -> eg
     });
     output.textures_delta.clear();
     output
+}
+
+#[test]
+fn file_tab_tooltip_shows_disk_metadata_and_reports_missing_files() {
+    let path = std::env::temp_dir().join(format!(
+        "rusted-tooltip-{}-{}.txt", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    std::fs::write(&path, "café").unwrap();
+    let modified = chrono::DateTime::<chrono::Local>::from(std::fs::metadata(&path).unwrap().modified().unwrap())
+        .format("%Y-%m-%d %H:%M:%S %:z").to_string();
+    let mut app = test_app();
+    app.tabs[0].path = Some(path.clone());
+    app.tabs[0].dirty = true;
+    app.tabs[0].text = "unsaved document contents".into();
+
+    let hover = |ctx: &egui::Context, app: &mut App| {
+        ctx.all_styles_mut(|style| style.interaction.tooltip_delay = 0.0);
+        let output = tab_frame(ctx, app, vec![]);
+        let pos = find_label(&output, &app.tabs[0].tab_title());
+        tab_frame(ctx, app, vec![egui::Event::PointerMoved(pos)]);
+        tab_frame(ctx, app, vec![])
+    };
+    let ctx = egui::Context::default();
+    let output = hover(&ctx, &mut app);
+    find_label(&output, &format!("{} (unsaved)", path.display()));
+    find_label(&output, &format!("Last modified: {modified}\nSize: 5 bytes"));
+
+    std::fs::write(&path, "longer disk contents").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1050));
+    let output = tab_frame(&ctx, &mut app, vec![]);
+    assert!(output.shapes.iter().any(|shape| matches!(
+        &shape.shape, egui::Shape::Text(text) if text.galley.job.text.contains("\nSize: 20 bytes")
+    )));
+    std::fs::remove_file(&path).unwrap();
+    let output = hover(&egui::Context::default(), &mut app);
+    assert!(output.shapes.iter().any(|shape| matches!(
+        &shape.shape, egui::Shape::Text(text) if text.galley.job.text.starts_with("File metadata unavailable:")
+    )));
+}
+
+#[test]
+fn tail_indicator_uses_darker_green_in_light_theme() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.tabs[0].tail = true;
+    let colors = |app: &mut App| {
+        let input = egui::RawInput { time: Some(0.0), ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| app.tab_bar(ui));
+        output.textures_delta.clear();
+        output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Circle(circle) if circle.fill != Color32::TRANSPARENT => Some(circle.fill),
+            _ => None,
+        }).collect::<Vec<_>>()
+    };
+    let dark = colors(&mut app);
+    app.light_theme = true;
+    ctx.set_visuals(theme_visuals(true));
+    let light = colors(&mut app);
+    assert_eq!(dark.len(), 1);
+    assert_eq!(light.len(), 1);
+    assert_eq!(dark[0], Color32::from_rgb(90, 200, 120));
+    assert!(light[0].g() > light[0].r() && light[0].g() > light[0].b());
+    assert!(light[0].r() < dark[0].r() && light[0].g() < dark[0].g() && light[0].b() < dark[0].b());
 }
 
 fn wrapped_tab_frame(ctx: &egui::Context, app: &mut App, width: f32, events: Vec<egui::Event>) -> egui::FullOutput {
@@ -4966,6 +4705,41 @@ fn tab_shortcut_frame(ctx: &egui::Context, app: &mut App, events: Vec<egui::Even
 }
 
 #[test]
+fn close_shortcut_discards_active_tab_and_preserves_a_blank_last_tab() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.tabs[0].text = "keep".into();
+    app.new_tab(None, "unsaved".into(), false, 0);
+    app.tabs[1].dirty = true;
+    let run = |app: &mut App| {
+        let input = egui::RawInput { events: vec![key_event(Key::W, Modifiers::COMMAND)], ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| {
+            app.close_shortcut(ui.ctx());
+            app.view_shortcuts(ui.ctx());
+            app.editor_ui(ui);
+        });
+        output.textures_delta.clear();
+    };
+    run(&mut app);
+    assert_eq!(app.tabs.len(), 1);
+    assert_eq!(app.tabs[0].text, "keep");
+    assert!(!app.tabs[0].word_wrap);
+    run(&mut app);
+    assert_eq!(app.tabs.len(), 1);
+    assert_eq!(app.tabs[0].text, "");
+    assert!(!app.tabs[0].dirty);
+
+    app.browser = Some(Browser {
+        mode: BrowserMode::Open, dir: PathBuf::new(), entries: Vec::new(),
+        name: String::new(), error: None, focus_name: false,
+    });
+    let id = app.tabs[0].id;
+    run(&mut app);
+    assert_eq!(app.tabs[0].id, id);
+    assert!(app.browser.is_some());
+}
+
+#[test]
 fn tab_shortcuts_cycle_wrap_and_focus_active_editor() {
     let ctx = egui::Context::default();
     let mut app = test_app();
@@ -4980,8 +4754,7 @@ fn tab_shortcuts_cycle_wrap_and_focus_active_editor() {
     tab_shortcut_frame(&ctx, &mut app, vec![forward()]);
     assert_eq!(app.active, 1);
     assert!(app.tabs[1].word_wrap);
-    #[allow(deprecated)]
-    let id = egui::Id::new(("editor", app.tabs[1].id));
+    let id = egui::Id::unique(("virtual_preview", app.tabs[1].id));
     assert!(ctx.memory(|memory| memory.has_focus(id)));
     assert_eq!(app.tabs[1].text, "second");
     tab_shortcut_frame(&ctx, &mut app, vec![forward(), forward()]);
@@ -5192,7 +4965,7 @@ fn json_toolbar_formats_active_file_and_supports_undo_redo() {
     let formatted = "{\n  \"x\": [\n    1,\n    2\n  ]\n}";
     assert_eq!(app.tabs[0].text, formatted);
     assert!(app.tabs[0].dirty);
-    assert!(app.tabs[0].filter.applied.is_none());
+    assert_eq!(app.tabs[0].filter.applied, Some(("2".into(), false)));
     assert_eq!(app.tabs[1].text, "other");
     app.update_filter(false);
     assert_eq!(app.tabs[0].filter.results[0].0, 3);
@@ -5268,7 +5041,6 @@ fn virtual_json_format_updates_search_and_preserves_edit_history() {
     for wrap in [false, true] {
         let ctx = egui::Context::default();
         let mut app = test_app();
-        app.virtual_preview = true;
         app.tabs[0].word_wrap = wrap;
         app.tabs[0].path = Some(PathBuf::from("first.JSON"));
         app.tabs[0].text = r#"{"x":[1,2]}"#.into();
@@ -5308,7 +5080,6 @@ fn virtual_json_format_handles_noop_invalid_and_disabled_states() {
     for wrap in [false, true] {
         let ctx = egui::Context::default();
         let mut app = test_app();
-        app.virtual_preview = true;
         app.tabs[0].word_wrap = wrap;
         app.tabs[0].path = Some(PathBuf::from("test.json"));
         app.tabs[0].text = "{}".into();
@@ -5336,7 +5107,7 @@ fn virtual_json_format_handles_noop_invalid_and_disabled_states() {
         app.tabs[0].tail = true;
         let output = toolbar_frame(&ctx, &mut app, vec![]);
         click_at(&ctx, &mut app, find_label(&output, "Format JSON"));
-        ctx.run_ui(egui::RawInput::default(), |ui| app.format_current_json(ui.ctx())).textures_delta.clear();
+        ctx.run_ui(egui::RawInput::default(), |_| app.format_current_json()).textures_delta.clear();
         assert!(app.tabs[0].tail);
         assert_eq!(app.tabs[0].text, " { } ");
         assert!(app.message.is_none());
@@ -5347,7 +5118,7 @@ fn virtual_json_format_handles_noop_invalid_and_disabled_states() {
         });
         let output = toolbar_frame(&ctx, &mut app, vec![]);
         click_at(&ctx, &mut app, find_label(&output, "Format JSON"));
-        ctx.run_ui(egui::RawInput::default(), |ui| app.format_current_json(ui.ctx())).textures_delta.clear();
+        ctx.run_ui(egui::RawInput::default(), |_| app.format_current_json()).textures_delta.clear();
         assert_eq!(app.tabs[0].text, " { } ");
         assert!(app.message.is_none());
     }
@@ -5357,7 +5128,6 @@ fn virtual_json_format_handles_noop_invalid_and_disabled_states() {
 fn virtual_json_format_preserves_full_long_line() {
     let ctx = egui::Context::default();
     let mut app = test_app();
-    app.virtual_preview = true;
     app.tabs[0].path = Some(PathBuf::from("test.json"));
     let value = "x".repeat(10_300);
     let original = format!("{{\"value\":\"{value}\"}}");
@@ -5371,11 +5141,10 @@ fn virtual_json_format_preserves_full_long_line() {
 
 #[test]
 fn json_format_keyboard_activation_does_not_insert_text_or_steal_focus() {
-    for (virtual_preview, wrap) in [(false, false), (true, false), (true, true)] {
+    for wrap in [false, true] {
         for (key, split) in [(Key::Space, false), (Key::Space, true), (Key::Enter, false)] {
             let ctx = egui::Context::default();
             let mut app = test_app();
-            app.virtual_preview = virtual_preview;
             app.tabs[0].word_wrap = !wrap;
             app.tabs[0].path = Some(PathBuf::from("test.json"));
             app.tabs[0].text = r#"{"x":1}"#.into();
@@ -5426,8 +5195,7 @@ fn find_toolbar_toggles_active_tab_filter() {
     assert!(!app.tabs[1].filter_open);
     click_at(&ctx, &mut app, find_label(&output, "Find"));
     assert!(!app.tabs[0].filter_open);
-    #[allow(deprecated)]
-    let id = egui::Id::new(("editor", app.tabs[0].id));
+    let id = egui::Id::unique(("virtual_preview", app.tabs[0].id));
     assert!(ctx.memory(|memory| memory.has_focus(id)));
     app.browser = Some(Browser {
         mode: BrowserMode::Open,
@@ -5440,67 +5208,6 @@ fn find_toolbar_toggles_active_tab_filter() {
     let output = toolbar_frame(&ctx, &mut app, vec![]);
     click_at(&ctx, &mut app, find_label(&output, "Find"));
     assert!(!app.tabs[0].filter_open);
-}
-
-#[test]
-fn edit_menu_clipboard_actions_use_editor_selection() {
-    let ctx = egui::Context::default();
-    let mut app = test_app();
-    let output = toolbar_frame(&ctx, &mut app, vec![]);
-    let text = output.shapes.iter().find_map(|shape| match &shape.shape {
-        egui::Shape::Text(text) if text.galley.rows.len() == 4 => Some(text),
-        _ => None,
-    }).unwrap();
-    let row = &text.galley.rows[0];
-    let start = text.pos + egui::vec2(row.pos.x + row.glyphs[1].pos.x, row.rect().center().y);
-    let end = text.pos + egui::vec2(row.pos.x + row.glyphs[4].pos.x, row.rect().center().y);
-    let button = |pos, pressed| egui::Event::PointerButton {
-        pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
-    };
-    toolbar_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(start), button(start, true)]);
-    toolbar_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(end)]);
-    toolbar_frame(&ctx, &mut app, vec![button(end, false)]);
-    #[allow(deprecated)]
-    let id = egui::Id::new(("editor", 0_u64));
-    let range = egui::text_edit::TextEditState::load(&ctx, id).unwrap().cursor.char_range().unwrap();
-    assert!(!range.is_empty(), "selection missing after drag: {range:?}");
-    let output = click_edit(&ctx, &mut app, "Copy");
-    assert!(output.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == "bcd")), "{:?}", output.platform_output.commands);
-    let output = click_edit(&ctx, &mut app, "Cut");
-    assert!(output.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == "bcd")));
-    assert!(app.tabs[0].text.starts_with("aefghij"));
-    let output = click_edit(&ctx, &mut app, "Paste");
-    assert!(output.viewport_output.values().any(|v| v.commands.iter().any(|c| matches!(c, egui::ViewportCommand::RequestPaste))));
-    toolbar_frame(&ctx, &mut app, vec![egui::Event::Paste("XYZ".into())]);
-    assert!(app.tabs[0].text.starts_with("aXYZefghij"));
-}
-
-#[test]
-fn edit_menu_clipboard_respects_rectangular_selection_and_tail() {
-    let ctx = egui::Context::default();
-    let mut app = test_app();
-    let output = toolbar_frame(&ctx, &mut app, vec![]);
-    let galley = output.shapes.iter().find_map(|shape| match &shape.shape {
-        egui::Shape::Text(text) if text.galley.rows.len() == 4 => Some(text.galley.clone()),
-        _ => None,
-    }).unwrap();
-    let row = &galley.rows[0];
-    app.tabs[0].col_sel = Some(ColSel {
-        anchor: (0, row.glyphs[1].pos.x),
-        head: (1, row.glyphs[4].pos.x),
-    });
-    let output = click_edit(&ctx, &mut app, "Copy");
-    assert!(output.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == "bcd\nbcd")));
-    let output = click_edit(&ctx, &mut app, "Cut");
-    assert!(output.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == "bcd\nbcd")));
-    assert!(app.tabs[0].text.starts_with("aefghij\naefghij"));
-    app.tabs[0].tail = true;
-    let text = app.tabs[0].text.clone();
-    click_edit(&ctx, &mut app, "Cut");
-    let output = click_edit(&ctx, &mut app, "Paste");
-    assert_eq!(app.tabs[0].text, text);
-    assert!(!output.viewport_output.values().any(|v| v.commands.iter().any(|c| matches!(c, egui::ViewportCommand::RequestPaste))));
-    assert!(app.tabs[0].tail);
 }
 
 #[test]
@@ -5523,65 +5230,6 @@ fn key_event(key: Key, modifiers: Modifiers) -> egui::Event {
 }
 
 #[test]
-fn keyboard_undo_ignores_cursor_only_history_and_preserves_position() {
-    let ctx = egui::Context::default();
-    let mut app = test_app();
-    app.tabs[0].text = (0..100).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n").into();
-    frame(&ctx, &mut app, vec![], false);
-    #[allow(deprecated)]
-    let id = egui::Id::new(("editor", app.tabs[0].id));
-    let mut state = egui::text_edit::TextEditState::load(&ctx, id).unwrap();
-    let first = egui::text::CCursorRange::one(egui::text::CCursor::new(0));
-    let last = egui::text::CCursorRange::one(egui::text::CCursor::new(app.tabs[0].text.len()));
-    let mut undoer = egui::util::undoer::Undoer::default();
-    undoer.add_undo(&(last, app.tabs[0].text.clone()));
-    state.set_undoer(undoer);
-    state.cursor.set_char_range(Some(first));
-    state.store(&ctx, id);
-    let before = frame(&ctx, &mut app, vec![], false);
-    assert!(ctx.memory(|m| m.has_focus(id)), "editor lacks focus");
-    assert_eq!(egui::text_edit::TextEditState::load(&ctx, id).unwrap().cursor.char_range(), Some(first), "before undo");
-    let text_y = |output: &egui::FullOutput| output.shapes.iter().find_map(|s| match &s.shape {
-        egui::Shape::Text(t) if t.galley.rows.len() == 100 => Some(t.pos.y),
-        _ => None,
-    }).unwrap();
-    let after = frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)], false);
-    let state = egui::text_edit::TextEditState::load(&ctx, id).unwrap();
-    assert_eq!(state.cursor.char_range(), Some(first));
-    assert_eq!(text_y(&before), text_y(&after));
-    assert_eq!(history_steps(&state, &app.tabs[0].text, false), 0);
-}
-
-#[test]
-fn keyboard_undo_and_shift_redo_skip_cursor_only_history() {
-    let ctx = egui::Context::default();
-    let mut app = test_app();
-    app.tabs[0].text = "changed".into();
-    frame(&ctx, &mut app, vec![], false);
-    #[allow(deprecated)]
-    let id = egui::Id::new(("editor", app.tabs[0].id));
-    let mut state = egui::text_edit::TextEditState::load(&ctx, id).unwrap();
-    let at = |i| egui::text::CCursorRange::one(egui::text::CCursor::new(i));
-    let mut undoer = egui::util::undoer::Undoer::default();
-    undoer.add_undo(&(at(0), "original".into()));
-    undoer.add_undo(&(at(1), "changed".into()));
-    undoer.add_undo(&(at(2), "changed".into()));
-    state.set_undoer(undoer);
-    state.cursor.set_char_range(Some(at(2)));
-    assert_eq!(history_steps(&state, "changed", false), 2);
-    state.store(&ctx, id);
-    assert!(ctx.memory(|m| m.has_focus(id)), "editor lacks focus");
-    frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)], false);
-    assert_eq!(app.tabs[0].text, "original");
-    frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND | Modifiers::SHIFT)], false);
-    assert_eq!(app.tabs[0].text, "changed");
-    frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)], false);
-    assert_eq!(app.tabs[0].text, "original");
-    frame(&ctx, &mut app, vec![key_event(Key::Y, Modifiers::COMMAND)], false);
-    assert_eq!(app.tabs[0].text, "changed");
-}
-
-#[test]
 fn edit_menu_disables_unavailable_actions_and_reports_clipboard_errors() {
     for (status, label) in [
         (Ok(false), "Paste"),
@@ -5597,7 +5245,6 @@ fn edit_menu_disables_unavailable_actions_and_reports_clipboard_errors() {
         let before = app.tabs[0].text.clone();
         let output = click_edit(&ctx, &mut app, label);
         assert_eq!(app.tabs[0].text, before, "{label}");
-        assert!(app.pending_edit.is_none(), "{label}");
         assert!(!output.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(_))), "{label}");
         assert!(!output.viewport_output.values().any(|v| v.commands.iter().any(|c| matches!(c, egui::ViewportCommand::RequestPaste))), "{label}");
         if status.is_err() {
@@ -5613,7 +5260,7 @@ fn view_shortcuts_toggle_only_the_active_tab() {
     let mut app = test_app();
     app.new_tab(None, "second".into(), false, 0);
     app.active = 0;
-    for key in [Key::W, Key::E, Key::T] {
+    for key in [Key::D, Key::E, Key::T] {
         let input = egui::RawInput {
             events: vec![key_event(key, Modifiers::COMMAND)],
             ..Default::default()
@@ -5641,7 +5288,7 @@ fn view_shortcuts_respect_browser_and_failed_tail_reload() {
         error: None,
         focus_name: false,
     });
-    for key in [Key::W, Key::E, Key::T] {
+    for key in [Key::D, Key::E, Key::T] {
         let input = egui::RawInput { events: vec![key_event(key, Modifiers::COMMAND)], ..Default::default() };
         let mut output = ctx.run_ui(input, |_| app.view_shortcuts(&ctx));
         output.textures_delta.clear();
@@ -5710,258 +5357,4 @@ fn toolbar_controls_current_tab_and_tail_reloads() {
     run(&mut app, vec![]);
     assert!(!app.tabs[1].word_wrap && !app.tabs[1].hidden_chars && !app.tabs[1].tail);
     std::fs::remove_file(path).unwrap();
-}
-
-#[test]
-fn hidden_tabs_keep_layout_and_draw_four_cell_markers() {
-    for font_size in [14.0, 32.0, 60.0] {
-        for scale in [1.0, 1.25] {
-            let ctx = egui::Context::default();
-            ctx.set_pixels_per_point(scale);
-            let mut app = test_app();
-            app.font_size = font_size;
-            app.tabs[0].text = "a\tb\tc\n\tdef".into();
-            let normal = frame(&ctx, &mut app, vec![], false);
-            app.tabs[0].hidden_chars = true;
-            let hidden = frame(&ctx, &mut app, vec![], false);
-            let get_galley = |output: &egui::FullOutput| {
-                output.shapes.iter().find_map(|shape| match &shape.shape {
-                    egui::Shape::Text(text) if text.galley.rows.len() == 2 => Some(text.galley.clone()),
-                    _ => None,
-                }).unwrap()
-            };
-            let normal_galley = get_galley(&normal);
-            let hidden_galley = get_galley(&hidden);
-            for (normal_row, hidden_row) in normal_galley.rows.iter().zip(&hidden_galley.rows) {
-                assert_eq!(normal_row.glyphs.len(), hidden_row.glyphs.len());
-                for (normal, hidden) in normal_row.glyphs.iter().zip(&hidden_row.glyphs) {
-                    assert_eq!(normal.chr, hidden.chr);
-                    assert!((normal.pos.x - hidden.pos.x).abs() < 0.01);
-                    assert!((normal.advance_width - hidden.advance_width).abs() < 0.01);
-                }
-
-            }
-            let markers = hidden.shapes.iter().filter(|shape| match &shape.shape {
-                egui::Shape::LineSegment { stroke, .. } => stroke.color == Color32::from_gray(140),
-                _ => false,
-            }).count();
-            assert_eq!(markers, 18, "six strokes for each of three tabs at font size {font_size}");
-        }
-    }
-}
-
-#[test]
-fn alt_drag_does_not_draw_linear_selection() {
-    let ctx = egui::Context::default();
-    let mut app = test_app();
-    frame(&ctx, &mut app, vec![], false);
-    #[allow(deprecated)]
-    let id = egui::Id::new(("editor", 0_u64));
-    let mut state = egui::text_edit::TextEditState::load(&ctx, id).unwrap();
-    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-        egui::text::CCursor::new(0),
-        egui::text::CCursor::new(25),
-    )));
-    state.store(&ctx, id);
-
-    let color = ctx.style_of(ctx.theme()).visuals.selection.bg_fill;
-    let start = egui::pos2(75.0, 10.0);
-    let end = egui::pos2(95.0, 55.0);
-    let alt = egui::Modifiers { alt: true, ..Default::default() };
-    let output = frame(&ctx, &mut app, vec![
-        egui::Event::PointerMoved(start),
-        egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: alt },
-    ], true);
-    assert!(app.tabs[0].col_drag);
-    assert!(!has_linear_selection(&output, color));
-    let output = frame(&ctx, &mut app, vec![egui::Event::PointerMoved(end)], true);
-    assert!(!has_linear_selection(&output, color));
-    let rectangle_color = color;
-    assert!(output.shapes.iter().any(|shape| {
-        matches!(&shape.shape, egui::Shape::Rect(rect) if rect.fill == rectangle_color)
-    }));
-    let selection = app.tabs[0].col_sel.unwrap();
-    assert_ne!(selection.anchor.0, selection.head.0);
-    assert_ne!(selection.anchor.1, selection.head.1);
-    let output = frame(&ctx, &mut app, vec![
-        egui::Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: alt },
-    ], true);
-    assert!(!has_linear_selection(&output, color));
-    assert!(!app.tabs[0].col_drag);
-    assert!(ctx.memory(|m| m.has_focus(id)), "editor lost focus after drag");
-    let galley = output.shapes.iter().find_map(|shape| match &shape.shape {
-        egui::Shape::Text(text) if text.galley.rows.len() == 4 => Some(text.galley.clone()),
-        _ => None,
-    }).unwrap();
-    let copied = column_text(&app.tabs[0].text, &selection, &galley);
-    let output = frame(&ctx, &mut app, vec![egui::Event::Copy], false);
-    assert!(output.platform_output.commands.iter().any(|command| {
-        matches!(command, egui::OutputCommand::CopyText(text) if text == &copied)
-    }));
-    let original = app.tabs[0].text.clone();
-    let output = frame(&ctx, &mut app, vec![egui::Event::Cut], false);
-    assert!(output.platform_output.commands.iter().any(|command| {
-        matches!(command, egui::OutputCommand::CopyText(text) if text == &copied)
-    }));
-    let mut expected = original;
-    delete_column(&mut expected, &selection, &galley);
-    assert_eq!(app.tabs[0].text, expected);
-
-    app.tabs[0].col_sel = Some(selection);
-    let output = frame(&ctx, &mut app, vec![], false);
-    let galley = output.shapes.iter().find_map(|shape| match &shape.shape {
-        egui::Shape::Text(text) if text.galley.rows.len() == 4 => Some(text.galley.clone()),
-        _ => None,
-    }).unwrap();
-    delete_column(&mut expected, &selection, &galley);
-    frame(&ctx, &mut app, vec![egui::Event::Key {
-        key: Key::Delete,
-        physical_key: None,
-        pressed: true,
-        repeat: false,
-        modifiers: egui::Modifiers::NONE,
-    }], false);
-    assert_eq!(app.tabs[0].text, expected);
-}
-
-#[test]
-fn normal_mouse_drag_still_draws_linear_selection() {
-    let ctx = egui::Context::default();
-    let mut app = test_app();
-    frame(&ctx, &mut app, vec![], false);
-    let start = egui::pos2(75.0, 10.0);
-    let end = egui::pos2(95.0, 55.0);
-    let modifiers = egui::Modifiers::NONE;
-    frame(&ctx, &mut app, vec![
-        egui::Event::PointerMoved(start),
-        egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers },
-    ], false);
-    let output = frame(&ctx, &mut app, vec![egui::Event::PointerMoved(end)], false);
-    assert!(has_linear_selection(&output, ctx.style_of(ctx.theme()).visuals.selection.bg_fill));
-    assert!(app.tabs[0].col_sel.is_none());
-    frame(&ctx, &mut app, vec![
-        egui::Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers },
-    ], false);
-    let output = frame(&ctx, &mut app, vec![egui::Event::Copy], false);
-    assert!(output.platform_output.commands.iter().any(|command| {
-        matches!(command, egui::OutputCommand::CopyText(text) if !text.is_empty())
-    }), "ordinary selection was not copied");
-}
-
-#[test]
-fn column_selection_copies_visible_characters_at_scaled_width() {
-    let ctx = egui::Context::default();
-    ctx.set_pixels_per_point(1.25);
-    let mut app = test_app();
-    app.tabs[0].text = format!("{}\n{}", "0123456789".repeat(12), "abcdefghij".repeat(12)).into();
-    let output = frame(&ctx, &mut app, vec![], false);
-    let text = output.shapes.iter().find_map(|shape| match &shape.shape {
-        egui::Shape::Text(text) if text.galley.rows.len() == 2 => Some(text),
-        _ => None,
-    }).unwrap();
-    let row0 = &text.galley.rows[0];
-    let row1 = &text.galley.rows[1];
-    let start = text.pos + egui::vec2(row0.pos.x + row0.glyphs[50].pos.x, row0.rect().center().y);
-    let end = text.pos + egui::vec2(row1.pos.x + row1.glyphs[55].pos.x, row1.rect().center().y);
-    let alt = egui::Modifiers { alt: true, ..Default::default() };
-    frame(&ctx, &mut app, vec![
-        egui::Event::PointerMoved(start),
-        egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: alt },
-    ], true);
-    frame(&ctx, &mut app, vec![egui::Event::PointerMoved(end)], true);
-    frame(&ctx, &mut app, vec![
-        egui::Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: alt },
-    ], true);
-    let output = frame(&ctx, &mut app, vec![egui::Event::Copy], false);
-    assert!(output.platform_output.commands.iter().any(|command| {
-        matches!(command, egui::OutputCommand::CopyText(text) if text == "01234\nabcde")
-    }), "incorrect block copied: {:?}", output.platform_output.commands);
-}
-
-#[test]
-fn column_selection_matches_glyph_positions_after_tab() {
-    for scale in [1.0, 1.25, 1.5] {
-        let ctx = egui::Context::default();
-        ctx.set_pixels_per_point(scale);
-        let mut app = test_app();
-        app.tabs[0].text = "prefix\tABCDEFG\nprefix\tABCDEFG".into();
-        let output = frame(&ctx, &mut app, vec![], false);
-        let text = output.shapes.iter().find_map(|shape| match &shape.shape {
-            egui::Shape::Text(text) if text.galley.rows.len() == 2 => Some(text),
-            _ => None,
-        }).unwrap();
-        let row0 = &text.galley.rows[0];
-        let row1 = &text.galley.rows[1];
-        let start = text.pos + egui::vec2(row0.pos.x + row0.glyphs[8].pos.x, row0.rect().center().y);
-        let end = text.pos + egui::vec2(row1.pos.x + row1.glyphs[11].pos.x, row1.rect().center().y);
-        let alt = egui::Modifiers { alt: true, ..Default::default() };
-        frame(&ctx, &mut app, vec![
-            egui::Event::PointerMoved(start),
-            egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: alt },
-        ], true);
-        let output = frame(&ctx, &mut app, vec![egui::Event::PointerMoved(end)], true);
-        let selection_color = ctx.style_of(ctx.theme()).visuals.selection.bg_fill;
-        let rect = output.shapes.iter().find_map(|shape| match &shape.shape {
-            egui::Shape::Rect(rect) if rect.fill == selection_color => Some(rect.rect),
-            _ => None,
-        }).unwrap();
-        assert!((rect.left() - start.x).abs() < 0.01);
-        assert!((rect.right() - end.x).abs() < 0.01);
-        frame(&ctx, &mut app, vec![
-            egui::Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: alt },
-        ], true);
-        let output = frame(&ctx, &mut app, vec![egui::Event::Copy], false);
-        assert!(output.platform_output.commands.iter().any(|command| {
-            matches!(command, egui::OutputCommand::CopyText(text) if text == "BCD\nBCD")
-        }), "scale {scale}: {:?}", output.platform_output.commands);
-    }
-}
-
-#[test]
-fn column_selection_uses_visible_rows() {
-    let ctx = egui::Context::default();
-    ctx.set_pixels_per_point(1.25);
-    let mut app = test_app();
-    app.tabs[0].text = (0..100).map(|i| format!("{i:03}-abcdefgh")).collect::<Vec<_>>().join("\n").into();
-    let output = frame(&ctx, &mut app, vec![], false);
-    let text = output.shapes.iter().find_map(|shape| match &shape.shape {
-        egui::Shape::Text(text) if text.galley.rows.len() == 100 => Some(text),
-        _ => None,
-    }).unwrap();
-    let start = text.pos + text.galley.rows[30].rect().center().to_vec2();
-    let end = text.pos + text.galley.rows[32].rect().center().to_vec2() + egui::vec2(12.0, 0.0);
-    let alt = egui::Modifiers { alt: true, ..Default::default() };
-    frame(&ctx, &mut app, vec![
-        egui::Event::PointerMoved(start),
-        egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: alt },
-    ], true);
-    let output = frame(&ctx, &mut app, vec![egui::Event::PointerMoved(end)], true);
-    let selection = app.tabs[0].col_sel.unwrap();
-    assert_eq!((selection.anchor.0, selection.head.0), (30, 32));
-    let text = output.shapes.iter().find_map(|shape| match &shape.shape {
-        egui::Shape::Text(text) if text.galley.rows.len() == 100 => Some(text),
-        _ => None,
-    }).unwrap();
-    let selection_color = ctx.style_of(ctx.theme()).visuals.selection.bg_fill;
-    let rect = output.shapes.iter().find_map(|shape| match &shape.shape {
-        egui::Shape::Rect(rect) if rect.fill == selection_color => Some(rect.rect),
-        _ => None,
-    }).unwrap();
-    assert!((rect.top() - (text.pos.y + text.galley.rows[30].rect().top())).abs() < 0.01);
-    assert!((rect.bottom() - (text.pos.y + text.galley.rows[32].rect().bottom())).abs() < 0.01);
-    frame(&ctx, &mut app, vec![
-        egui::Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: alt },
-    ], true);
-    let output = frame(&ctx, &mut app, vec![egui::Event::Copy], false);
-    let (l0, l1, _, _) = selection.bounds();
-    let expected = (l0..=l1)
-        .map(|line| {
-            let (c0, c1) = columns_for_row(&text.galley, line, selection.bounds().2, selection.bounds().3);
-            format!("{line:03}-abcdefgh").chars().skip(c0).take(c1 - c0).collect::<String>()
-        })
-        .collect::<Vec<_>>().join("\n");
-    assert!(!expected.is_empty());
-    assert!(output.platform_output.commands.iter().any(|command| {
-        matches!(command, egui::OutputCommand::CopyText(text) if text == &expected)
-    }));
 }

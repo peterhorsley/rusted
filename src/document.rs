@@ -62,30 +62,6 @@ impl LineIndex {
         Self { checkpoints, lines, long_lines }
     }
 
-    fn line_start_char(&self, text: &str, line: usize) -> Option<usize> {
-        if line >= self.lines {
-            return None;
-        }
-        let checkpoint = &self.checkpoints[self.checkpoints.partition_point(|entry| entry.line <= line) - 1];
-        let mut byte = checkpoint.byte;
-        let mut chars = checkpoint.chars;
-        for current in checkpoint.line..line {
-            match self.long_lines.binary_search_by_key(&current, |long| long.line) {
-                Ok(index) => {
-                    let long = &self.long_lines[index];
-                    byte = long.end + 1;
-                    chars += long.chars;
-                }
-                Err(_) => {
-                    let end = byte + text[byte..].find('\n').expect("indexed line has a newline") + 1;
-                    chars += char_count(&text[byte..end]);
-                    byte = end;
-                }
-            }
-        }
-        Some(chars)
-    }
-
     fn line_start_byte(&self, text: &str, line: usize) -> Option<usize> {
         if line >= self.lines {
             return None;
@@ -246,11 +222,6 @@ impl DocumentText {
 
     pub(crate) fn has_truncated_preview_lines(&mut self) -> bool {
         !self.index().long_lines.is_empty()
-    }
-
-    pub(crate) fn line_start_char(&mut self, line: usize) -> Option<usize> {
-        let (text, index) = (&self.text, &mut self.index);
-        index.get_or_insert_with(|| LineIndex::new(text)).line_start_char(text, line)
     }
 
     pub(crate) fn line_range(&mut self, line: usize) -> Option<Range<usize>> {
@@ -417,10 +388,8 @@ mod tests {
         assert!(actual.lines - 1 - actual.checkpoints.last().unwrap().line <= 2 * LINES_PER_CHECKPOINT);
         for line in 0..expected.lines {
             assert_eq!(actual.line_start_byte(&doc.text, line), expected.line_start_byte(&doc.text, line), "line {line}");
-            assert_eq!(actual.line_start_char(&doc.text, line), expected.line_start_char(&doc.text, line), "line {line}");
         }
         assert_eq!(actual.line_start_byte(&doc.text, expected.lines), None);
-        assert_eq!(actual.line_start_char(&doc.text, expected.lines), None);
     }
 
     #[test]
