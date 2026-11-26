@@ -56,6 +56,7 @@ impl App {
                 format!("Warning: lines over {} KiB are truncated in the preview and wrapped Find results; the full text is retained.", MAX_PREVIEW_LINE_BYTES / 1024),
             );
         }
+        self.background.paint(ui);
         if self.tabs[self.active].word_wrap {
             self.wrapped_preview_ui(ui);
             return;

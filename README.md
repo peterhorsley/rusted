@@ -216,6 +216,13 @@ parameters; place the cursor on a file and click the button.
 
 The Edit menu provides undo, redo, cut, copy and paste. The Program > About
 dialog shows application information, shortcuts and integration instructions.
+On Windows, Program > Transparency adjusts the opacity of the whole window
+live. The range is 0–95% transparency so the window remains visible. OK saves
+the setting for future launches; Cancel or Escape restores the previous value.
+Program > Background selects a JPEG background for the editor and Find results,
+or None to restore the normal theme. The image is scaled to fill the window
+without distortion and the choice is saved. Add `background-*.jpg` files to
+`src/assets` and rebuild to include additional choices.
 The toolbar beneath the file tabs opens Filter / Find and controls word wrap,
 hidden characters and tailing for the current tab.
 Word wrap and hidden-character markers also apply to the filter results.

@@ -219,7 +219,10 @@ pub(crate) struct App {
     pub(crate) filter_history: Vec<String>,
     pub(crate) replace_history: Vec<String>,
     pub(crate) toolbar_icons: Option<Result<ToolbarIcons, String>>,
+    pub(crate) background: crate::background::Background,
     pub(crate) about_open: bool,
+    #[cfg(windows)]
+    pub(crate) transparency: crate::transparency::Transparency,
     pub(crate) light_theme: bool,
     pub(crate) about_icon: Option<Result<egui::TextureHandle, String>>,
     pub(crate) edit_menu_open: bool,
@@ -299,7 +302,11 @@ impl eframe::App for App {
     // event with a Start phase makes egui treat it as direct (unsmoothed) input.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         let dropped_files = std::mem::take(&mut raw_input.dropped_files);
-        if !dropped_files.is_empty() {
+        #[cfg(windows)]
+        let dialog_open = self.transparency.dialog.is_some();
+        #[cfg(not(windows))]
+        let dialog_open = false;
+        if !dialog_open && !dropped_files.is_empty() {
             self.open_dropped_files(dropped_files);
         }
         if !raw_input.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { .. })) {
@@ -325,29 +332,41 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         #[cfg(windows)]
         self.handle_launches();
-        self.tab_shortcuts(ctx);
-        self.close_shortcut(ctx);
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
-            self.browser = None;
-            self.new_tab(None, String::new(), false, 0);
+        #[cfg(windows)]
+        if let Err(error) = self.transparency.ensure_applied() {
+            self.message = Some(format!("Cannot maintain window transparency: {error}"));
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::O)) {
-            self.open_browser();
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) {
-            self.save();
-        }
-        self.view_shortcuts(ctx);
-        self.goto_shortcut(ctx);
-        if ctx.input_mut(|i| {
-            i.consume_key(Modifiers::NONE, Key::F5) | i.consume_key(Modifiers::COMMAND, Key::R)
-        }) {
-            self.reload();
-        }
-        if ctx.input_mut(|i| {
-            i.consume_key(Modifiers::NONE, Key::F4) | i.consume_key(Modifiers::COMMAND, Key::F)
-        }) {
-            self.toggle_filter();
+        #[cfg(windows)]
+        self.transparency.request_startup_repaint(ctx);
+        #[cfg(windows)]
+        let dialog_open = self.transparency.dialog.is_some();
+        #[cfg(not(windows))]
+        let dialog_open = false;
+        if !dialog_open {
+            self.tab_shortcuts(ctx);
+            self.close_shortcut(ctx);
+            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
+                self.browser = None;
+                self.new_tab(None, String::new(), false, 0);
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::O)) {
+                self.open_browser();
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) {
+                self.save();
+            }
+            self.view_shortcuts(ctx);
+            self.goto_shortcut(ctx);
+            if ctx.input_mut(|i| {
+                i.consume_key(Modifiers::NONE, Key::F5) | i.consume_key(Modifiers::COMMAND, Key::R)
+            }) {
+                self.reload();
+            }
+            if ctx.input_mut(|i| {
+                i.consume_key(Modifiers::NONE, Key::F4) | i.consume_key(Modifiers::COMMAND, Key::F)
+            }) {
+                self.toggle_filter();
+            }
         }
         let zoom = ctx.input(|i| i.zoom_delta());
         ctx.input(|i| {
@@ -365,7 +384,7 @@ impl eframe::App for App {
                 }
             }
         });
-        if zoom != 1.0 {
+        if !dialog_open && zoom != 1.0 {
             self.font_size = (self.font_size * zoom).clamp(6.0, 96.0);
         }
         if self.browser.is_none() {
@@ -412,6 +431,8 @@ impl eframe::App for App {
             root.ctx().request_repaint();
         }
         self.about_ui(root.ctx());
+        #[cfg(windows)]
+        self.transparency_ui(root.ctx());
     }
 }
 
@@ -562,7 +583,10 @@ impl App {
             filter_history: Vec::new(),
             replace_history: Vec::new(),
             toolbar_icons: None,
+            background: crate::background::Background::default(),
             about_open: false,
+            #[cfg(windows)]
+            transparency: crate::transparency::Transparency::new(),
             light_theme: light_theme,
             about_icon: None,
             edit_menu_open: false,
@@ -583,6 +607,13 @@ impl App {
         }
         if app.tabs.is_empty() {
             app.new_tab(None, String::new(), false, 0);
+        }
+        if let Err(error) = app.background.restore(&cc.egui_ctx) {
+            let error = format!("Cannot restore background: {error}");
+            app.message = Some(match app.message.take() {
+                Some(message) => format!("{message}; {error}"),
+                None => error,
+            });
         }
         app
     }

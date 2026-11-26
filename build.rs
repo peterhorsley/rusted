@@ -21,6 +21,34 @@ fn git(args: &[&str]) -> io::Result<String> {
 
 fn main() -> io::Result<()> {
     println!("cargo:rerun-if-changed=gitversion-fast.sh");
+    let assets = Path::new("src").join("assets");
+    println!("cargo:rerun-if-changed={}", assets.display());
+    let mut backgrounds = Vec::new();
+    for entry in std::fs::read_dir(&assets)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let filename = entry.file_name();
+        let candidate = filename.to_string_lossy();
+        if candidate.starts_with("background-") && candidate.ends_with(".jpg") {
+            let name = filename.into_string()
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Background filename is not UTF-8"))?;
+            println!("cargo:rerun-if-changed={}", entry.path().display());
+            let path = std::fs::canonicalize(entry.path())?;
+            let path = path.to_str()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Asset path is not UTF-8"))?;
+            backgrounds.push((name, path.to_owned()));
+        }
+    }
+    backgrounds.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut manifest = String::from("pub(crate) static BACKGROUNDS: &[(&str, &[u8])] = &[\n");
+    for (name, path) in backgrounds {
+        manifest.push_str(&format!("    ({name:?}, include_bytes!({path:?})),\n"));
+    }
+    manifest.push_str("];\n");
+    let out_dir = std::env::var_os("OUT_DIR").ok_or_else(|| io::Error::other("OUT_DIR is not set"))?;
+    std::fs::write(PathBuf::from(out_dir).join("backgrounds.rs"), manifest)?;
     for name in [
         "GITHUB_HEAD_REF",
         "GITHUB_REF_NAME",

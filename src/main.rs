@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod background;
 mod document;
 mod editor;
 mod search;
@@ -13,6 +14,8 @@ mod virtual_filter;
 mod preview_selection;
 #[cfg(windows)]
 mod single_instance;
+#[cfg(windows)]
+mod transparency;
 #[cfg(test)]
 mod tests;
 
@@ -83,6 +86,7 @@ pub(crate) fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Err("Cannot obtain the Windows window handle".into());
             };
             let mut app = app;
+            app.init_transparency(window.hwnd.get());
             app.launches = Some(single_instance::listen(listener, cc.egui_ctx.clone(), Some(window.hwnd.get())));
             app
         };

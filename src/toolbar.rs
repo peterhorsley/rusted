@@ -258,6 +258,7 @@ impl App {
         }
         ui.separator();
 
+        self.background.paint(ui);
         let font = FontId::monospace(self.font_size);
         let row_h = ui.fonts_mut(|f| f.row_height(&font)) + ui.spacing().item_spacing.y;
         let tab = &mut self.tabs[self.active];
@@ -412,6 +413,31 @@ impl App {
                     self.light_theme = !self.light_theme;
                     ui.ctx().set_visuals(theme_visuals(self.light_theme));
                     save_light_theme(self.light_theme);
+                    ui.close();
+                }
+                ui.menu_button("Background", |ui| {
+                    if ui.selectable_label(self.background.selected().is_none(), "None").clicked() {
+                        self.message = None;
+                        if let Err(error) = self.background.select(ui.ctx(), None) {
+                            self.message = Some(format!("Cannot save background: {error}"));
+                        }
+                        ui.close();
+                    }
+                    for &(name, _) in crate::background::BACKGROUNDS {
+                        let label = crate::background::friendly_name(name);
+                        if ui.selectable_label(self.background.selected() == Some(name), label).clicked() {
+                            self.message = None;
+                            if let Err(error) = self.background.select(ui.ctx(), Some(name)) {
+                                self.message = Some(format!("Cannot set background: {error}"));
+                            }
+                            ui.close();
+                        }
+                    }
+                });
+                #[cfg(windows)]
+                if ui.button("Transparency").clicked() {
+                    self.focus_editor = false;
+                    self.transparency.open(ui.ctx());
                     ui.close();
                 }
                 if ui.button("About").clicked() {

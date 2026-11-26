@@ -6,7 +6,7 @@ use eframe::egui::{self, Color32, FontId, Key, Modifiers};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-fn test_app() -> App {
+pub(crate) fn test_app() -> App {
     let mut app = App {
         tabs: Vec::new(),
         active: 0,
@@ -19,7 +19,10 @@ fn test_app() -> App {
         filter_history: Vec::new(),
         replace_history: Vec::new(),
         toolbar_icons: None,
+        background: crate::background::Background::default(),
         about_open: false,
+        #[cfg(windows)]
+        transparency: crate::transparency::Transparency::new(),
         light_theme: false,
         about_icon: None,
         edit_menu_open: false,
@@ -364,6 +367,12 @@ fn viewport_editor_is_default_and_has_no_mode_switch() {
     assert!(visible.len() < 100, "only viewport rows should be laid out");
     let output = goto_click(&ctx, &mut app, find_label(&output, "Program"));
     find_label(&output, "About");
+    #[cfg(windows)]
+    {
+        let transparency = find_label(&output, "Transparency");
+        goto_click(&ctx, &mut app, transparency);
+        assert!(app.transparency.dialog.is_some());
+    }
     assert!(!output.shapes.iter().any(|shape| matches!(
         &shape.shape, egui::Shape::Text(text) if text.galley.job.text.contains("virtual preview")
     )));
