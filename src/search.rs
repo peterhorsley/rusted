@@ -1,4 +1,6 @@
 use eframe::egui::{self, Color32, FontId};
+use crate::virtual_filter::PreviewFilterWrapCache;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub(crate) enum HighlightColor {
@@ -65,6 +67,9 @@ pub(crate) fn match_ranges(line: &str, pattern: &str, case: bool) -> Vec<std::op
     }
     let lower = line.to_lowercase();
     let needle = pattern.to_lowercase();
+    if line.is_ascii() {
+        return lower.match_indices(&needle).map(|(start, s)| start..start + s.len()).collect();
+    }
     let mut boundaries = Vec::new();
     let mut offset = 0;
     for (index, ch) in line.char_indices() {
@@ -103,46 +108,115 @@ pub(crate) fn replace_matches(text: &str, pattern: &str, replacement: &str, case
     changed.then_some(output)
 }
 
-pub(crate) fn search_layout(text: &str, highlights: &SearchHighlights, selected_line: Option<usize>, hidden: bool, font: &FontId, width: f32, light: bool) -> egui::text::LayoutJob {
-    let (normal, hit, selected) = if light {
-        (Color32::from_gray(50), Color32::BLACK, Color32::from_rgb(150, 105, 0))
+fn search_colors(light: bool) -> (Color32, Color32, Color32) {
+    if light {
+        (Color32::from_gray(50), Color32::BLACK, Color32::from_rgb(0, 38, 255))
     } else {
-        (Color32::from_gray(212), Color32::WHITE, Color32::YELLOW)
-    };
+        (Color32::from_gray(212), Color32::WHITE, Color32::from_rgb(0, 255, 255))
+    }
+}
+
+fn preview_line_layout(
+    text: &str, truncated: bool, matches: &[std::ops::Range<usize>], selected_line: bool,
+    font: &FontId, width: f32, light: bool,
+) -> egui::text::LayoutJob {
+    let (normal, hit, selected) = search_colors(light);
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = width;
-    let append = |job: &mut egui::text::LayoutJob, s: &str, color| {
-        let shown = if hidden { s.replace(' ', "·") } else { s.to_owned() };
-        job.append(&shown, 0.0, egui::TextFormat { font_id: font.clone(), color, ..Default::default() });
+    let mut append = |text: &str, color| {
+        job.append(text, 0.0, egui::TextFormat { font_id: font.clone(), color, ..Default::default() });
     };
-    let matches_current_text = highlights.active && text == highlights.snapshot;
-    if !matches_current_text && selected_line.is_none() {
-        append(&mut job, text, normal);
-        return job;
-    }
-    for (i, line) in text.split_inclusive('\n').enumerate() {
-        if selected_line == Some(i) {
-            append(&mut job, line, selected);
-            continue;
-        }
-        let content = line.strip_suffix('\n').unwrap_or(line);
+    if selected_line {
+        append(text, selected);
+    } else {
         let mut start = 0;
-        if let Some(ranges) = matches_current_text.then(|| highlights.lines.get(i)).flatten() {
-            for range in ranges {
-                if range.start < start {
-                    continue;
-                }
-                append(&mut job, &content[start..range.start], normal);
-                append(&mut job, &content[range.clone()], hit);
-                start = range.end;
+        for range in matches {
+            if range.start >= text.len() {
+                break;
             }
+            if range.start < start {
+                continue;
+            }
+            let end = range.end.min(text.len());
+            append(&text[start..range.start], normal);
+            append(&text[range.start..end], hit);
+            start = end;
         }
-        append(&mut job, &line[start..], normal);
+        append(&text[start..], normal);
     }
-    if text.is_empty() {
-        append(&mut job, "", normal);
+    if truncated {
+        append("…", if selected_line { selected } else { normal });
     }
     job
+}
+
+pub(crate) struct PreviewHighlights<'a> {
+    highlights: &'a SearchHighlights,
+    selected_line: Option<usize>,
+    current: bool,
+    light: bool,
+    background: Option<Color32>,
+}
+
+impl<'a> PreviewHighlights<'a> {
+    pub(crate) fn new(
+        highlights: &'a SearchHighlights, revision: u64, selected_line: Option<usize>,
+        color: HighlightColor, light: bool,
+    ) -> Self {
+        let current = !highlights.active || highlights.is_current(revision);
+        let background = (highlights.active && current && color != HighlightColor::DarkGray)
+            .then(|| color.themed(light));
+        Self { highlights, selected_line, current, light, background }
+    }
+
+    fn matches(&self, line: usize) -> &[std::ops::Range<usize>] {
+        if self.highlights.active && self.current {
+            self.highlights.lines.get(line).map_or(&[], Vec::as_slice)
+        } else {
+            &[]
+        }
+    }
+
+    pub(crate) fn layout(
+        &self, ui: &egui::Ui, line: usize, text: &str, truncated: bool, font: &FontId, width: f32,
+    ) -> Arc<egui::Galley> {
+        let job = preview_line_layout(
+            text, truncated, self.matches(line), self.current && self.selected_line == Some(line),
+            font, width, self.light,
+        );
+        ui.fonts_mut(|fonts| fonts.layout_job(job))
+    }
+
+    pub(crate) fn paint_background(
+        &self, ui: &egui::Ui, lines: &[crate::preview_selection::DisplayedLine], clip: egui::Rect,
+    ) {
+        let Some(color) = self.background else { return };
+        let painter = ui.painter().with_clip_rect(clip);
+        for line in lines {
+            if self.matches(line.line).is_empty() {
+                continue;
+            }
+            let first = line.galley.rows.partition_point(|row| line.pos.y + row.rect().bottom() < clip.top());
+            for row in &line.galley.rows[first..] {
+                let y = line.pos.y + row.rect().top();
+                if y > clip.bottom() { break; }
+                painter.rect_filled(
+                    egui::Rect::from_min_max(egui::pos2(clip.left(), y), egui::pos2(clip.right(), y + row.rect().height())),
+                    0.0, color,
+                );
+            }
+            if line.newline_wraps {
+                let y = line.pos.y + line.galley.size().y;
+                let height = line.galley.rows[0].rect().height();
+                if y <= clip.bottom() && y + height >= clip.top() {
+                    painter.rect_filled(
+                        egui::Rect::from_min_max(egui::pos2(clip.left(), y), egui::pos2(clip.right(), y + height)),
+                        0.0, color,
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -150,10 +224,20 @@ pub(crate) struct SearchHighlights {
     pub(crate) snapshot: String,
     pub(crate) lines: Vec<Vec<std::ops::Range<usize>>>,
     pub(crate) active: bool,
+    revision: Option<u64>,
 }
 
 impl SearchHighlights {
+    pub(crate) fn set_revision(&mut self, revision: u64) {
+        self.revision = Some(revision);
+    }
+
+    pub(crate) fn is_current(&self, revision: u64) -> bool {
+        self.revision == Some(revision)
+    }
+
     pub(crate) fn search(&mut self, text: &str, pattern: &str, case: bool) {
+        self.revision = None;
         self.active = !pattern.is_empty();
         if self.active {
             self.snapshot = text.to_owned();
@@ -164,21 +248,33 @@ impl SearchHighlights {
         }
     }
 
-    pub(crate) fn edited(&mut self, text: &str) {
-        if !self.active || self.snapshot == text {
+    pub(crate) fn virtual_edit(
+        &mut self, doc: &mut crate::document::DocumentText, old_revision: u64,
+        range: std::ops::Range<usize>, replacement: &str, first: usize, old_last: usize,
+        pattern: &str, case: bool,
+    ) {
+        if !self.active {
+            self.set_revision(doc.revision());
             return;
         }
-        let old: Vec<_> = self.snapshot.split('\n').collect();
-        let new: Vec<_> = text.split('\n').collect();
-        let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
-        let suffix = old[prefix..].iter().rev().zip(new[prefix..].iter().rev())
-            .take_while(|(a, b)| a == b).count();
-        let end = self.lines.len().saturating_sub(suffix);
-        self.lines.splice(prefix..end, std::iter::repeat_with(Vec::new).take(new.len() - prefix - suffix));
-        self.snapshot = text.to_owned();
+        if !self.is_current(old_revision) {
+            self.search(doc, pattern, case);
+            self.set_revision(doc.revision());
+            return;
+        }
+        self.snapshot.replace_range(range, replacement);
+        let last = first + replacement.bytes().filter(|byte| *byte == b'\n').count();
+        let mut lines = Vec::new();
+        for line in first..=last {
+            let range = doc.line_range(line).expect("edited line exists");
+            lines.push(match_ranges(&doc[range], pattern, case));
+        }
+        self.lines.splice(first..old_last + 1, lines);
+        self.set_revision(doc.revision());
     }
 
     pub(crate) fn tailed(&mut self, text: &str, pattern: &str, case: bool) {
+        self.revision = None;
         if !self.active {
             return;
         }
@@ -196,20 +292,51 @@ impl SearchHighlights {
 
 #[derive(Default)]
 pub(crate) struct FilterState {
-    // (0-based line number, line text)
-    pub(crate) results: Vec<(usize, String)>,
+    // (0-based line number, line text, terminated by a newline)
+    pub(crate) results: Vec<(usize, String, bool)>,
     // Byte offset and line number of the first line not yet fully scanned.
     pub(crate) offset: usize,
     pub(crate) line: usize,
     pub(crate) applied: Option<(String, bool)>,
     pub(crate) selected: Option<usize>,
     pub(crate) needs_rescan: bool,
+    pub(crate) preview_wrap_cache: Option<PreviewFilterWrapCache>,
 }
 
 impl FilterState {
+    pub(crate) fn virtual_edit(
+        &mut self, doc: &mut crate::document::DocumentText, first: usize, old_last: usize,
+        inserted_lines: usize, pattern: &str, case: bool,
+    ) {
+        self.preview_wrap_cache = None;
+        self.selected = None;
+        let start = self.results.partition_point(|entry| entry.0 < first);
+        let end = self.results.partition_point(|entry| entry.0 <= old_last);
+        let total = doc.line_count();
+        let mut matches = Vec::new();
+        let needle = if case { pattern.to_owned() } else { pattern.to_lowercase() };
+        for line in first..=first + inserted_lines {
+            let range = doc.line_range(line).expect("edited line exists");
+            let text = &doc[range];
+            if !needle.is_empty() && if case { text.contains(&needle) } else { text.to_lowercase().contains(&needle) } {
+                matches.push((line, text.to_owned(), line + 1 < total));
+            }
+        }
+        let suffix = start + matches.len();
+        self.results.splice(start..end, matches);
+        for entry in &mut self.results[suffix..] {
+            entry.0 = entry.0 - (old_last - first) + inserted_lines;
+        }
+        self.line = total - 1;
+        self.offset = doc.line_range(self.line).expect("last line exists").start;
+        self.needs_rescan = false;
+    }
+
     pub(crate) fn scan(&mut self, text: &str, pat: &str, case: bool) {
+        self.preview_wrap_cache = None;
         let keep = self.line;
-        self.results.retain(|r| r.0 < keep);
+        let retained = self.results.partition_point(|r| r.0 < keep);
+        self.results.truncate(retained);
         if self.offset > text.len() || !text.is_char_boundary(self.offset) {
             self.results.clear();
             self.offset = 0;
@@ -226,7 +353,7 @@ impl FilterState {
             let hit = !needle.is_empty()
                 && if case { l.contains(&needle) } else { l.to_lowercase().contains(&needle) };
             if hit {
-                self.results.push((line, l.to_owned()));
+                self.results.push((line, l.to_owned(), terminated));
             }
             if !terminated {
                 break;

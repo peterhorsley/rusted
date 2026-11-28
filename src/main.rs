@@ -1,12 +1,21 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod background;
+mod document;
 mod editor;
 mod search;
 mod settings;
 mod toolbar;
+mod virtual_preview;
+mod wrapped_preview;
+mod sparse_heights;
+mod virtual_filter;
+mod preview_selection;
 #[cfg(windows)]
 mod single_instance;
+#[cfg(windows)]
+mod transparency;
 #[cfg(test)]
 mod tests;
 
@@ -54,6 +63,8 @@ pub(crate) fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
     let icon = eframe::icon_data::from_png_bytes(APP_ICON).expect("Cannot load application icon");
     let mut viewport = egui::ViewportBuilder::default().with_inner_size([1000.0, 700.0]).with_title("RustEd").with_icon(icon).with_drag_and_drop(true);
+    #[cfg(windows)]
+    { viewport = viewport.with_transparent(true); }
     let mut centered = true;
     if let Some(w) = load_window() {
         viewport = viewport.with_inner_size(w.size).with_maximized(w.maximized);
@@ -77,6 +88,7 @@ pub(crate) fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return Err("Cannot obtain the Windows window handle".into());
             };
             let mut app = app;
+            app.init_transparency();
             app.launches = Some(single_instance::listen(listener, cc.egui_ctx.clone(), Some(window.hwnd.get())));
             app
         };

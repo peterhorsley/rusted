@@ -1,10 +1,11 @@
-use crate::editor::*;
+use crate::document::DocumentText;
 use crate::search::*;
 use crate::settings::*;
 use crate::toolbar::*;
-use eframe::egui::{self, Color32, FontId, Key, Modifiers};
+use crate::wrapped_preview::VirtualPreviewState;
+use eframe::egui::{self, Color32, Key, Modifiers};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 pub(crate) const DEFAULT_FONT_SIZE: f32 = 14.0;
 
@@ -25,7 +26,7 @@ pub(crate) fn remember_history(history: &mut Vec<String>, value: &str) {
 pub(crate) struct Tab {
     pub(crate) id: u64,
     pub(crate) path: Option<PathBuf>,
-    pub(crate) text: String,
+    pub(crate) text: DocumentText,
     pub(crate) saved_text: String,
     pub(crate) crlf: bool,
     // Bytes of the file on disk that are reflected in `text`.
@@ -48,11 +49,10 @@ pub(crate) struct Tab {
     pub(crate) applied: (String, bool),
     pub(crate) focus_filter: bool,
     pub(crate) word_wrap: bool,
-    pub(crate) col_sel: Option<ColSel>,
-    pub(crate) col_drag: bool,
     pub(crate) hidden_chars: bool,
     pub(crate) tail: bool,
     pub(crate) scroll_to_end: bool,
+    pub(crate) preview: VirtualPreviewState,
 }
 
 impl Tab {
@@ -86,56 +86,174 @@ pub(crate) enum BrowserMode {
     SaveAs,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum SortColumn {
+    Name,
+    Size,
+    Date,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum SortDirection {
+    Ascending,
+    Descending,
+}
+
+pub(crate) struct BrowserEntry {
+    pub(crate) name: String,
+    pub(crate) is_dir: bool,
+    pub(crate) size: Option<u64>,
+    pub(crate) modified: Option<SystemTime>,
+}
+
 pub(crate) struct Browser {
     pub(crate) mode: BrowserMode,
     // Empty path means the list of drives (Windows only).
     pub(crate) dir: PathBuf,
-    pub(crate) entries: Vec<(String, bool)>,
+    pub(crate) dir_input: String,
+    pub(crate) entries: Vec<BrowserEntry>,
     pub(crate) name: String,
     pub(crate) error: Option<String>,
     pub(crate) focus_name: bool,
+    pub(crate) focus_path: u8,
+    pub(crate) sort_column: SortColumn,
+    pub(crate) sort_direction: SortDirection,
+    pub(crate) sort_initialized: bool,
+    pub(crate) selected_entry: Option<usize>,
+    pub(crate) scroll_to_entry: bool,
+    pub(crate) typeahead: String,
+    pub(crate) typeahead_time: Option<f64>,
 }
 
 impl Browser {
     pub(crate) fn new(mode: BrowserMode, dir: PathBuf, name: String) -> Self {
-        let mut b = Browser { mode, dir, entries: Vec::new(), name, error: None, focus_name: true };
+        let dir_input = if dir.as_os_str().is_empty() {
+            String::new()
+        } else {
+            dir.to_string_lossy().into_owned()
+        };
+        let mut b = Browser {
+            mode,
+            dir,
+            dir_input,
+            entries: Vec::new(),
+            name,
+            error: None,
+            focus_name: true,
+            // Closing the File menu can restore its focus on the following frame.
+            focus_path: if mode == BrowserMode::Open { 2 } else { 0 },
+            sort_column: SortColumn::Name,
+            sort_direction: SortDirection::Ascending,
+            sort_initialized: false,
+            selected_entry: None,
+            scroll_to_entry: false,
+            typeahead: String::new(),
+            typeahead_time: None,
+        };
         b.refresh();
         b
     }
 
     pub(crate) fn go(&mut self, dir: PathBuf) {
-        self.dir = dir;
+        self.dir = dir.clone();
+        self.dir_input = if dir.as_os_str().is_empty() {
+            String::new()
+        } else {
+            dir.to_string_lossy().into_owned()
+        };
         self.refresh();
+        self.scroll_to_entry = true;
     }
 
     pub(crate) fn refresh(&mut self) {
+        self.typeahead.clear();
+        self.typeahead_time = None;
         self.entries.clear();
+        self.selected_entry = None;
         self.error = None;
         if self.dir.as_os_str().is_empty() {
             for c in b'A'..=b'Z' {
                 let d = format!("{}:\\", c as char);
                 if Path::new(&d).exists() {
-                    self.entries.push((d, true));
+                    self.entries.push(BrowserEntry {
+                        name: d,
+                        is_dir: true,
+                        size: None,
+                        modified: None,
+                    });
                 }
             }
+            self.sort_entries();
             return;
+        }
+        if cfg!(windows) || self.dir.parent().is_some_and(|parent| !parent.as_os_str().is_empty()) {
+            self.entries.push(BrowserEntry {
+                name: "..".to_owned(),
+                is_dir: true,
+                size: None,
+                modified: None,
+            });
         }
         match std::fs::read_dir(&self.dir) {
             Ok(rd) => {
-                for e in rd.flatten() {
-                    let is_dir = match e.file_type() {
-                        Ok(t) if t.is_dir() => true,
-                        Ok(t) if t.is_symlink() => e.path().is_dir(),
-                        _ => false,
+                for result in rd {
+                    let e = match result {
+                        Ok(entry) => entry,
+                        Err(error) => {
+                            self.error = Some(format!("Cannot read some directory entries: {error}"));
+                            continue;
+                        }
                     };
-                    self.entries.push((e.file_name().to_string_lossy().into_owned(), is_dir));
+                    let metadata = match std::fs::metadata(e.path()) {
+                        Ok(metadata) => Some(metadata),
+                        Err(error) => {
+                            self.error = Some(format!("Cannot read metadata for {}: {error}", e.path().display()));
+                            None
+                        }
+                    };
+                    let is_dir = metadata.as_ref().is_some_and(|metadata| metadata.is_dir());
+                    let modified = metadata.as_ref().and_then(|metadata| match metadata.modified() {
+                        Ok(time) => Some(time),
+                        Err(error) => {
+                            self.error = Some(format!("Cannot read modification date for {}: {error}", e.path().display()));
+                            None
+                        }
+                    });
+                    self.entries.push(BrowserEntry {
+                        name: e.file_name().to_string_lossy().into_owned(),
+                        is_dir,
+                        size: metadata.as_ref().filter(|_| !is_dir).map(|metadata| metadata.len()),
+                        modified,
+                    });
                 }
-                self.entries.sort_by(|a, b| {
-                    b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
-                });
+                self.sort_entries();
             }
             Err(e) => self.error = Some(e.to_string()),
         }
+    }
+
+    pub(crate) fn sort_entries(&mut self) {
+        self.entries.sort_by(|a, b| {
+            match (a.name == "..", b.name == "..", a.is_dir, b.is_dir) {
+                (true, false, _, _) => std::cmp::Ordering::Less,
+                (false, true, _, _) => std::cmp::Ordering::Greater,
+                (_, _, true, false) => std::cmp::Ordering::Less,
+                (_, _, false, true) => std::cmp::Ordering::Greater,
+                _ => {
+                    let col_cmp = match self.sort_column {
+                        SortColumn::Name => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                        SortColumn::Size => a.size.cmp(&b.size),
+                        SortColumn::Date => a.modified.cmp(&b.modified),
+                    };
+                    let col_cmp = if self.sort_direction == SortDirection::Descending {
+                        col_cmp.reverse()
+                    } else {
+                        col_cmp
+                    };
+                    col_cmp.then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                }
+            }
+        });
     }
 
     pub(crate) fn up(&mut self) {
@@ -150,6 +268,31 @@ impl Browser {
                 }
             }
         }
+    }
+
+    pub(crate) fn top(&mut self) {
+        if cfg!(windows) {
+            self.go(PathBuf::new());
+        } else {
+            self.go(PathBuf::from(std::path::MAIN_SEPARATOR.to_string()));
+        }
+    }
+
+    pub(crate) fn set_sort(&mut self, column: SortColumn) {
+        let selected = self.selected_entry.and_then(|index| self.entries.get(index)).map(|entry| entry.name.clone());
+        if self.sort_column == column {
+            self.sort_direction = if self.sort_direction == SortDirection::Ascending {
+                SortDirection::Descending
+            } else {
+                SortDirection::Ascending
+            };
+        } else {
+            self.sort_column = column;
+            self.sort_direction = SortDirection::Ascending;
+        }
+        self.sort_entries();
+        self.selected_entry = selected.and_then(|name| self.entries.iter().position(|entry| entry.name == name));
+        self.scroll_to_entry = self.selected_entry.is_some();
     }
 }
 
@@ -213,17 +356,19 @@ pub(crate) struct App {
     pub(crate) next_id: u64,
     pub(crate) recent: Vec<PathBuf>,
     pub(crate) font_size: f32,
+    pub(crate) zoom: ZoomState,
     pub(crate) browser: Option<Browser>,
     pub(crate) message: Option<String>,
     pub(crate) focus_editor: bool,
     pub(crate) filter_history: Vec<String>,
     pub(crate) replace_history: Vec<String>,
     pub(crate) toolbar_icons: Option<Result<ToolbarIcons, String>>,
+    pub(crate) background: crate::background::Background,
     pub(crate) about_open: bool,
+    #[cfg(windows)]
+    pub(crate) transparency: crate::transparency::Transparency,
     pub(crate) light_theme: bool,
     pub(crate) about_icon: Option<Result<egui::TextureHandle, String>>,
-    pub(crate) editor_selection: Option<(u64, egui::text::CCursorRange)>,
-    pub(crate) pending_edit: Option<PendingEdit>,
     pub(crate) edit_menu_open: bool,
     pub(crate) clipboard_status: Result<bool, String>,
     #[cfg(windows)]
@@ -231,8 +376,8 @@ pub(crate) struct App {
     #[cfg(test)]
     pub(crate) clipboard_test_status: Option<Result<bool, String>>,
     pub(crate) window: WindowState,
+    pub(crate) window_zoom: Option<f32>,
     pub(crate) last_poll: Instant,
-    pub(crate) status: (usize, usize, usize),
 }
 
 // Replaces the tab's contents with the file on disk, discarding unsaved edits.
@@ -240,9 +385,10 @@ pub(crate) fn reload_from_disk(tab: &mut Tab, path: &Path) -> bool {
     let Ok(bytes) = std::fs::read(path) else { return false };
     let s = String::from_utf8_lossy(&bytes).into_owned();
     tab.crlf = s.contains("\r\n");
-    tab.text = if tab.crlf { s.replace("\r\n", "\n") } else { s };
+    tab.text = (if tab.crlf { s.replace("\r\n", "\n") } else { s }).into();
     tab.saved_text = tab.text.clone();
     tab.search_highlights.search(&tab.text, &tab.applied.0, tab.applied.1);
+    tab.search_highlights.set_revision(tab.text.revision());
     tab.disk_len = bytes.len() as u64;
     tab.dirty = false;
     tab.highlight = None;
@@ -288,13 +434,20 @@ pub(crate) fn read_tail(tab: &mut Tab, path: &Path) -> bool {
         return false;
     }
     let s = if tab.crlf { s.replace("\r\n", "\n") } else { s };
+    let previous_revision = tab.text.revision();
     tab.text.push_str(&s);
+    tab.preview.selection.preserve_after_append(previous_revision, tab.text.revision());
     tab.saved_text.push_str(&s);
     tab.disk_len += buf.len() as u64;
     true
 }
 
 impl eframe::App for App {
+    #[cfg(windows)]
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0; 4]
+    }
+
     // egui low-pass filters discrete wheel notches over several frames. Preceding each wheel
     // event with a Start phase makes egui treat it as direct (unsmoothed) input.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
@@ -326,6 +479,7 @@ impl eframe::App for App {
         #[cfg(windows)]
         self.handle_launches();
         self.tab_shortcuts(ctx);
+        self.close_shortcut(ctx);
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
             self.browser = None;
             self.new_tab(None, String::new(), false, 0);
@@ -349,23 +503,15 @@ impl eframe::App for App {
             self.toggle_filter();
         }
         let zoom = ctx.input(|i| i.zoom_delta());
-        ctx.input(|i| {
-            let vp = i.viewport();
-            let maximized = vp.maximized.unwrap_or(false);
-            if vp.minimized.unwrap_or(false) {
-                return;
-            }
-            self.window.maximized = maximized;
-            // Keep the last restored geometry so it survives exiting while maximized.
-            if !maximized {
-                if let (Some(inner), Some(outer)) = (vp.inner_rect, vp.outer_rect) {
-                    self.window.size = inner.size();
-                    self.window.pos = Some(outer.min);
-                }
-            }
-        });
+        let ui_zoom = ctx.zoom_factor();
+        if ctx.input(|i| update_window_state(&mut self.window, i.viewport(), ui_zoom, &mut self.window_zoom)) {
+            ctx.request_repaint();
+        }
         if zoom != 1.0 {
             self.font_size = (self.font_size * zoom).clamp(6.0, 96.0);
+        }
+        if let Err(error) = self.zoom.update(ctx) {
+            self.message = Some(format!("Cannot save UI zoom: {error}"));
         }
         if self.browser.is_none() {
             let tab_tail = self.tabs[self.active].tail;
@@ -386,40 +532,113 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        egui::Panel::top("menu").show(root, |ui| self.menu_bar(ui));
-        egui::Panel::top("tabs").show(root, |ui| self.tab_bar(ui));
-        egui::Panel::top("view_toolbar").show(root, |ui| self.view_toolbar(ui));
-        egui::Panel::bottom("status").show(root, |ui| {
-            ui.horizontal(|ui| {
-                let (total, l, c) = self.status;
-                ui.label(format!("Lines: {total}    Ln: {l}    Col: {c}"));
-                if let Some(m) = &self.message {
-                    ui.colored_label(Color32::LIGHT_RED, m);
-                }
-            });
-        });
+        self.show_ui(root);
+    }
+}
+
+impl App {
+    pub(crate) fn view_opacity(&self) -> u8 {
+        #[cfg(windows)]
+        { self.transparency.opacity() }
+        #[cfg(not(windows))]
+        { 255 }
+    }
+
+    pub(crate) fn show_ui(&mut self, root: &mut egui::Ui) {
+        #[cfg(windows)]
+        let seam_underlay = root.painter().add(egui::Shape::Noop);
+        let menu = egui::Panel::top("menu").show(root, |ui| self.menu_bar(ui));
+        #[cfg(windows)]
+        let mut seams = vec![menu.response.rect.bottom()];
+        #[cfg(not(windows))]
+        let _ = menu;
+        let browser_visible = self.browser.is_some();
+        if !browser_visible {
+            let tabs = egui::Panel::top("tabs").show(root, |ui| self.tab_bar(ui));
+            let toolbar = egui::Panel::top("view_toolbar").show(root, |ui| self.view_toolbar(ui));
+            #[cfg(windows)]
+            seams.extend([tabs.response.rect.bottom(), toolbar.response.rect.bottom()]);
+            #[cfg(not(windows))]
+            let _ = (tabs, toolbar);
+        }
+        let status = egui::Panel::bottom("status").show(root, |ui| self.status_ui(ui));
+        #[cfg(windows)]
+        seams.push(status.response.rect.top());
+        let shown_status = status.inner;
+        #[cfg(windows)]
+        {
+            let bounds = root.ctx().content_rect().intersect(root.clip_rect());
+            let margin = 1.0 + 2.0 / root.ctx().pixels_per_point();
+            root.painter().set(seam_underlay, egui::Shape::Vec(seams.into_iter().map(|y| {
+                egui::Shape::rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(bounds.left(), y - margin),
+                        egui::pos2(bounds.right(), y + margin),
+                    ),
+                    0.0,
+                    root.visuals().panel_fill,
+                )
+            }).collect()));
+        }
         if self.tabs[self.active].goto_open && self.browser.is_none() {
             egui::Panel::bottom(("goto", self.tabs[self.active].id)).show(root, |ui| self.goto_ui(ui));
         }
         if self.tabs[self.active].filter_open && self.browser.is_none() {
-            egui::Panel::bottom(("filter", self.tabs[self.active].id))
+            let mut panel = egui::Panel::bottom(("filter", self.tabs[self.active].id))
                 .resizable(true)
                 .default_size(260.0)
-                .min_size(60.0)
-                .show(root, |ui| self.filter_ui(ui));
+                .min_size(60.0);
+            if self.view_opacity() < 255 {
+                panel = panel.frame(egui::Frame::side_top_panel(root.style()).fill(Color32::TRANSPARENT));
+            }
+            panel.show(root, |ui| self.filter_ui(ui));
         }
-        egui::CentralPanel::default().show(root, |ui| {
+        let mut panel = egui::CentralPanel::default();
+        if self.browser.is_none() && self.view_opacity() < 255 {
+            panel = panel.frame(egui::Frame::central_panel(root.style()).fill(Color32::TRANSPARENT));
+        }
+        panel.show(root, |ui| {
             if self.browser.is_some() {
                 self.browser_ui(ui);
             } else {
                 self.editor_ui(ui);
             }
         });
+        if browser_visible && self.browser.is_none() {
+            root.ctx().request_repaint();
+        }
+        if self.browser.is_none() && self.virtual_status() != shown_status {
+            root.ctx().request_repaint();
+        }
         self.about_ui(root.ctx());
+        #[cfg(windows)]
+        self.transparency_ui(root.ctx());
     }
 }
 
 impl App {
+    fn virtual_status(&mut self) -> (usize, Option<(usize, usize)>) {
+        let tab = &mut self.tabs[self.active];
+        let total = tab.text.line_count();
+        let caret = tab.preview.selection.caret_position(&mut tab.text);
+        (total, caret)
+    }
+
+    pub(crate) fn status_ui(&mut self, ui: &mut egui::Ui) -> (usize, Option<(usize, usize)>) {
+        let virtual_status = self.virtual_status();
+        ui.horizontal(|ui| {
+            let (total, caret) = virtual_status;
+            let (line, column) = caret.map_or(("-".to_owned(), "-".to_owned()), |(line, column)| {
+                (line.to_string(), column.to_string())
+            });
+            ui.label(format!("Lines: {total}    Ln: {line}    Col: {column}"));
+            if let Some(m) = &self.message {
+                ui.colored_label(Color32::LIGHT_RED, m);
+            }
+        });
+        virtual_status
+    }
+
     #[cfg(windows)]
     pub(crate) fn handle_launches(&mut self) {
         while let Some(result) = self.launches.as_ref().and_then(|receiver| receiver.try_recv().ok()) {
@@ -461,7 +680,7 @@ impl App {
 
     pub(crate) fn view_shortcuts(&mut self, ctx: &egui::Context) {
         if self.browser.is_none() {
-            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::W)) {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::D)) {
                 let tab = &mut self.tabs[self.active];
                 tab.word_wrap = !tab.word_wrap;
             }
@@ -472,6 +691,12 @@ impl App {
             if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::T)) {
                 self.toggle_tail();
             }
+        }
+    }
+
+    pub(crate) fn close_shortcut(&mut self, ctx: &egui::Context) {
+        if self.browser.is_none() && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::W)) {
+            self.close_tab(self.active);
         }
     }
 
@@ -522,54 +747,30 @@ impl App {
         self.focus_editor = true;
     }
 
-    pub(crate) fn edit_availability(&self, ui: &egui::Ui) -> (bool, bool, bool) {
-        let tab = &self.tabs[self.active];
-        #[allow(deprecated)]
-        let id = egui::Id::new(("editor", tab.id));
-        let state = egui::text_edit::TextEditState::load(ui.ctx(), id);
-        let undo = state.as_ref().is_some_and(|s| history_steps(s, &tab.text, false) > 0);
-        let redo = state.as_ref().is_some_and(|s| history_steps(s, &tab.text, true) > 0);
-        let selected = if let Some(selection) = tab.col_sel {
-            let shown: String = if tab.hidden_chars {
-                tab.text.chars().map(|c| if c == ' ' { '·' } else { c }).collect()
-            } else {
-                tab.text.clone()
-            };
-            let job = egui::text::LayoutJob::simple(
-                shown, FontId::monospace(self.font_size), Color32::WHITE, f32::INFINITY,
-            );
-            let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
-            column_text(&tab.text, &selection, &galley).chars().any(|c| c != '\n')
-        } else {
-            self.editor_selection
-                .filter(|(id, _)| *id == tab.id)
-                .map(|(_, range)| !range.is_empty())
-                .unwrap_or(false)
-        };
-        (undo, redo, selected)
-    }
-
     pub(crate) fn new(cc: &eframe::CreationContext<'_>, file: Option<PathBuf>, tail: bool) -> Self {
         let light_theme = load_light_theme();
         cc.egui_ctx.set_visuals(theme_visuals(light_theme));
         cc.egui_ctx.all_styles_mut(|s| s.scroll_animation = egui::style::ScrollAnimation::none());
+        let (zoom, zoom_error) = ZoomState::load(&cc.egui_ctx, recent_file().map(|path| path.with_file_name("zoom.txt")));
         let mut app = App {
             tabs: Vec::new(),
             active: 0,
             next_id: 0,
             recent: load_recent(),
             font_size: DEFAULT_FONT_SIZE,
+            zoom,
             browser: None,
-            message: None,
+            message: zoom_error,
             focus_editor: true,
             filter_history: Vec::new(),
             replace_history: Vec::new(),
             toolbar_icons: None,
+            background: crate::background::Background::default(),
             about_open: false,
+            #[cfg(windows)]
+            transparency: crate::transparency::Transparency::new(),
             light_theme: light_theme,
             about_icon: None,
-            editor_selection: None,
-            pending_edit: None,
             edit_menu_open: false,
             clipboard_status: Ok(false),
             #[cfg(windows)]
@@ -581,14 +782,21 @@ impl App {
                 size: egui::vec2(1000.0, 700.0),
                 maximized: false,
             }),
+            window_zoom: None,
             last_poll: Instant::now(),
-            status: (1, 1, 1),
         };
         if let Some(p) = file {
             app.open_startup_file(p, tail);
         }
         if app.tabs.is_empty() {
             app.new_tab(None, String::new(), false, 0);
+        }
+        if let Err(error) = app.background.restore(&cc.egui_ctx) {
+            let error = format!("Cannot restore background: {error}");
+            app.message = Some(match app.message.take() {
+                Some(message) => format!("{message}; {error}"),
+                None => error,
+            });
         }
         app
     }
@@ -606,7 +814,7 @@ impl App {
             id: self.next_id,
             path,
             saved_text: text.clone(),
-            text,
+            text: text.into(),
             crlf,
             disk_len,
             dirty: false,
@@ -630,8 +838,7 @@ impl App {
             hidden_chars: false,
             tail: false,
             scroll_to_end: false,
-            col_sel: None,
-            col_drag: false,
+            preview: VirtualPreviewState::default(),
         });
         self.next_id += 1;
         self.active = self.tabs.len() - 1;
@@ -783,37 +990,19 @@ impl App {
         }
     }
 
-    pub(crate) fn replace_tab_text(&mut self, ctx: &egui::Context, text: String) {
+    pub(crate) fn replace_tab_text(&mut self, text: String) {
         let tab = &mut self.tabs[self.active];
         if text == tab.text {
             return;
         }
-        #[allow(deprecated)]
-        let id = egui::Id::new(("editor", tab.id));
-        let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
-        let old_range = state.cursor.char_range()
-            .unwrap_or_else(|| egui::text::CCursorRange::one(egui::text::CCursor::new(0)));
-        let cursor = usize::from(old_range.primary.index).min(text.chars().count());
-        let new_range = egui::text::CCursorRange::one(egui::text::CCursor::new(cursor));
-        let mut undoer = state.undoer();
-        undoer.add_undo(&(old_range, tab.text.clone()));
-        undoer.feed_state(ctx.input(|input| input.time), &(new_range, text.clone()));
-        undoer.add_undo(&(new_range, text.clone()));
-        state.set_undoer(undoer);
-        state.cursor.set_char_range(Some(new_range));
-        state.store(ctx, id);
-        tab.text = text;
-        tab.search_highlights.edited(&tab.text);
-        tab.dirty = tab.text != tab.saved_text;
-        tab.highlight = None;
-        tab.col_sel = None;
-        tab.col_drag = false;
-        tab.filter.applied = None;
-        self.editor_selection = Some((tab.id, new_range));
+        if let Err(error) = crate::preview_selection::replace_document(tab, text) {
+            self.message = Some(error.to_owned());
+            return;
+        }
         self.focus_editor = true;
     }
 
-    pub(crate) fn replace_all(&mut self, ctx: &egui::Context) {
+    pub(crate) fn replace_all(&mut self) {
         let tab = &self.tabs[self.active];
         if tab.tail {
             return;
@@ -822,17 +1011,20 @@ impl App {
             remember_history(&mut self.replace_history, &tab.replace_text);
         }
         if let Some(text) = replace_matches(&tab.text, &tab.filter_text, &tab.replace_text, tab.case_sensitive) {
-            self.replace_tab_text(ctx, text);
+            self.replace_tab_text(text);
             self.update_filter(false);
         }
     }
 
-    pub(crate) fn format_current_json(&mut self, ctx: &egui::Context) {
+    pub(crate) fn format_current_json(&mut self) {
         let tab = &self.tabs[self.active];
+        if tab.tail || self.browser.is_some() {
+            return;
+        }
         match format_json(&tab.text) {
             Ok(formatted) => {
                 self.message = None;
-                self.replace_tab_text(ctx, formatted);
+                self.replace_tab_text(formatted);
             }
             Err(error) => self.message = Some(format!("Cannot format JSON: {error}")),
         }
@@ -844,6 +1036,7 @@ impl App {
         remember_history(&mut self.filter_history, &text);
         tab.applied = (text, tab.case_sensitive);
         tab.search_highlights.search(&tab.text, &tab.applied.0, tab.applied.1);
+        tab.search_highlights.set_revision(tab.text.revision());
         tab.filter.applied = None;
         self.update_filter(false);
     }
@@ -864,6 +1057,7 @@ impl App {
         if disk_changed {
             tab.scroll_to_end = true;
             tab.search_highlights.tailed(&tab.text, &tab.applied.0, tab.applied.1);
+            tab.search_highlights.set_revision(tab.text.revision());
         }
         if !filter_open {
             return;

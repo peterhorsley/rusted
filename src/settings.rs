@@ -1,5 +1,6 @@
 use eframe::egui;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 
 pub(crate) const MAX_RECENT: usize = 10;
 
@@ -21,10 +22,90 @@ pub(crate) fn load_recent() -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+pub(crate) struct ZoomState {
+    path: Option<PathBuf>,
+    last_seen: f32,
+    restore_pending: Option<f32>,
+}
+
+impl ZoomState {
+    pub(crate) fn load(ctx: &egui::Context, path: Option<PathBuf>) -> (Self, Option<String>) {
+        let mut state = Self { path, last_seen: ctx.zoom_factor(), restore_pending: None };
+        let result = state.path.as_deref()
+            .ok_or_else(|| io::Error::other("Cannot determine the application settings directory"))
+            .and_then(load_zoom);
+        match result {
+            Ok(Some(zoom)) => {
+                if zoom != state.last_seen {
+                    ctx.set_zoom_factor(zoom);
+                    state.restore_pending = Some(zoom);
+                }
+                state.last_seen = zoom;
+                (state, None)
+            }
+            Ok(None) => (state, None),
+            Err(error) => (state, Some(format!("Cannot restore UI zoom: {error}"))),
+        }
+    }
+
+    pub(crate) fn update(&mut self, ctx: &egui::Context) -> io::Result<()> {
+        let zoom = ctx.zoom_factor();
+        if let Some(pending) = self.restore_pending {
+            if zoom != pending {
+                return Ok(());
+            }
+            self.restore_pending = None;
+        }
+        if zoom == self.last_seen {
+            return Ok(());
+        }
+        self.last_seen = zoom;
+        let path = self.path.as_deref()
+            .ok_or_else(|| io::Error::other("Cannot determine the application settings directory"))?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, zoom.to_string())
+    }
+}
+
+fn load_zoom(path: &Path) -> io::Result<Option<f32>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let zoom = text.trim().parse::<f32>()
+        .ok().filter(|zoom| zoom.is_finite() && (0.2..=5.0).contains(zoom))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid UI zoom setting"))?;
+    Ok(Some(zoom))
+}
+
 pub(crate) struct WindowState {
     pub(crate) pos: Option<egui::Pos2>,
     pub(crate) size: egui::Vec2,
     pub(crate) maximized: bool,
+}
+
+pub(crate) fn update_window_state(
+    window: &mut WindowState, viewport: &egui::ViewportInfo, zoom: f32, previous_zoom: &mut Option<f32>,
+) -> bool {
+    // Viewport geometry may still use the previous scale on the first frame after a zoom.
+    if *previous_zoom != Some(zoom) {
+        *previous_zoom = Some(zoom);
+        return true;
+    }
+    if viewport.minimized.unwrap_or(false) {
+        return false;
+    }
+    window.maximized = viewport.maximized.unwrap_or(false);
+    if !window.maximized {
+        if let (Some(inner), Some(outer)) = (viewport.inner_rect, viewport.outer_rect) {
+            window.size = inner.size() * zoom;
+            window.pos = Some((outer.min.to_vec2() * zoom).to_pos2());
+        }
+    }
+    false
 }
 
 pub(crate) fn window_file() -> Option<PathBuf> {
@@ -71,4 +152,94 @@ pub(crate) fn save_window(w: &WindowState) {
         f,
         format!("{} {} {} {} {}", p.x, p.y, w.size.x, w.size.y, w.maximized as u8),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(ctx: &egui::Context, zoom: &mut ZoomState, events: Vec<egui::Event>) -> io::Result<()> {
+        let mut result = Ok(());
+        let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            result = zoom.update(ui.ctx());
+        });
+        output.textures_delta.clear();
+        result
+    }
+
+    #[test]
+    fn ui_zoom_persists_shortcuts_and_restores_across_contexts() {
+        let dir = std::env::temp_dir().join(format!(
+            "rusted-zoom-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let path = dir.join("zoom.txt");
+        let ctx = egui::Context::default();
+        let (mut zoom, error) = ZoomState::load(&ctx, Some(path.clone()));
+        assert!(error.is_none());
+        frame(&ctx, &mut zoom, vec![]).unwrap();
+        let shortcut = |key| egui::Event::Key {
+            key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND,
+        };
+        frame(&ctx, &mut zoom, vec![shortcut(egui::Key::Plus)]).unwrap();
+        frame(&ctx, &mut zoom, vec![]).unwrap();
+        assert_eq!(load_zoom(&path).unwrap(), Some(1.1));
+        frame(&ctx, &mut zoom, vec![shortcut(egui::Key::Plus)]).unwrap();
+        frame(&ctx, &mut zoom, vec![]).unwrap();
+        assert_eq!(load_zoom(&path).unwrap(), Some(1.2));
+
+        let restored = egui::Context::default();
+        let (mut zoom, error) = ZoomState::load(&restored, Some(path.clone()));
+        assert!(error.is_none());
+        frame(&restored, &mut zoom, vec![]).unwrap();
+        assert_eq!(restored.zoom_factor(), 1.2);
+        assert_eq!(load_zoom(&path).unwrap(), Some(1.2));
+        frame(&restored, &mut zoom, vec![shortcut(egui::Key::Minus)]).unwrap();
+        frame(&restored, &mut zoom, vec![]).unwrap();
+        assert_eq!(load_zoom(&path).unwrap(), Some(1.1));
+        frame(&restored, &mut zoom, vec![shortcut(egui::Key::Num0)]).unwrap();
+        frame(&restored, &mut zoom, vec![]).unwrap();
+        assert_eq!(load_zoom(&path).unwrap(), Some(1.0));
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn ui_zoom_reports_invalid_settings_and_write_failures() {
+        let path = std::env::temp_dir().join(format!(
+            "rusted-invalid-zoom-{}-{}.txt", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        for invalid in ["NaN", "0", "6", "invalid"] {
+            std::fs::write(&path, invalid).unwrap();
+            let ctx = egui::Context::default();
+            let (_, error) = ZoomState::load(&ctx, Some(path.clone()));
+            assert!(error.is_some(), "{invalid}");
+        }
+        std::fs::remove_file(&path).unwrap();
+        let ctx = egui::Context::default();
+        let (mut zoom, _) = ZoomState::load(&ctx, None);
+        ctx.set_zoom_factor(1.5);
+        assert!(frame(&ctx, &mut zoom, vec![]).is_err());
+    }
+
+    #[test]
+    fn window_geometry_is_saved_independently_of_ui_zoom() {
+        let mut window = WindowState { pos: None, size: egui::Vec2::ZERO, maximized: false };
+        let viewport = egui::ViewportInfo {
+            inner_rect: Some(egui::Rect::from_min_size(egui::pos2(60.0, 100.0), egui::vec2(800.0, 600.0))),
+            outer_rect: Some(egui::Rect::from_min_size(egui::pos2(50.0, 90.0), egui::vec2(820.0, 640.0))),
+            ..Default::default()
+        };
+        let mut previous_zoom = None;
+        assert!(update_window_state(&mut window, &viewport, 1.5, &mut previous_zoom));
+        assert!(!update_window_state(&mut window, &viewport, 1.5, &mut previous_zoom));
+        assert_eq!(window.size, egui::vec2(1200.0, 900.0));
+        assert_eq!(window.pos, Some(egui::pos2(75.0, 135.0)));
+        let maximized = egui::ViewportInfo { maximized: Some(true), ..viewport };
+        assert!(update_window_state(&mut window, &maximized, 2.0, &mut previous_zoom));
+        assert!(!update_window_state(&mut window, &maximized, 2.0, &mut previous_zoom));
+        assert!(window.maximized);
+        assert_eq!(window.size, egui::vec2(1200.0, 900.0));
+    }
 }
