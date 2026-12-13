@@ -5402,7 +5402,7 @@ fn about_dialog_uses_bold_headings_bright_text_and_warning_icon() {
             egui::Shape::Mesh(mesh) if mesh.texture_id == icon.id() => Some(mesh.calc_bounds()),
             _ => None,
         }).expect("warning icon must be drawn");
-        let message = find_label(&output, "RustEd is designed for power users.  When closing a file or quitting the program, by default, all unsaved local edits are automatically discarded, you will not be prompted to 'Save changes'.  Use Ctrl+S to save your changes whenever needed or disable this in the Program menu.");
+        let message = find_label(&output, "RustEd is designed for power users.  When closing a file or quitting the program, by default, all unsaved local edits are automatically discarded, you will not be prompted to 'Save changes'.  Use Ctrl+S to save your changes whenever needed or enable prompting in the Program menu.");
         assert!(rect.right() < message.x);
         assert!((rect.width() / rect.height() - icon.size_vec2().x / icon.size_vec2().y).abs() < 0.01);
     }

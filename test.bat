@@ -1,0 +1,3 @@
+@echo Testing...
+@cargo test --locked --quiet
+@echo Done
