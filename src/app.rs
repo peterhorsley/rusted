@@ -46,7 +46,8 @@ pub(crate) struct Tab {
     pub(crate) filter_text: String,
     pub(crate) replace_text: String,
     pub(crate) case_sensitive: bool,
-    pub(crate) applied: (String, bool),
+    pub(crate) special_chars: bool,
+    pub(crate) applied: (String, bool, bool),
     pub(crate) focus_filter: bool,
     pub(crate) word_wrap: bool,
     pub(crate) hidden_chars: bool,
@@ -350,6 +351,14 @@ pub(crate) fn format_json(text: &str) -> Result<String, serde_json::Error> {
     Ok(output)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnsavedPrompt {
+    Close(u64),
+    CloseOthers(u64),
+    Reload(u64),
+    Quit,
+}
+
 pub(crate) struct App {
     pub(crate) tabs: Vec<Tab>,
     pub(crate) active: usize,
@@ -358,6 +367,13 @@ pub(crate) struct App {
     pub(crate) font_size: f32,
     pub(crate) zoom: ZoomState,
     pub(crate) browser: Option<Browser>,
+    pub(crate) unsaved_edits: UnsavedEdits,
+    pub(crate) unsaved_edits_path: Option<PathBuf>,
+    pub(crate) unsaved_prompt: Option<UnsavedPrompt>,
+    pub(crate) pending_unsaved_action: Option<UnsavedPrompt>,
+    pub(crate) prompt_needs_focus: bool,
+    pub(crate) close_after_save: Option<u64>,
+    pub(crate) quit_approved: bool,
     pub(crate) message: Option<String>,
     pub(crate) focus_editor: bool,
     pub(crate) filter_history: Vec<String>,
@@ -369,6 +385,8 @@ pub(crate) struct App {
     pub(crate) transparency: crate::transparency::Transparency,
     pub(crate) light_theme: bool,
     pub(crate) about_icon: Option<Result<egui::TextureHandle, String>>,
+    pub(crate) warning_icon: Option<Result<egui::TextureHandle, String>>,
+    pub(crate) question_icon: Option<Result<egui::TextureHandle, String>>,
     pub(crate) edit_menu_open: bool,
     pub(crate) clipboard_status: Result<bool, String>,
     #[cfg(windows)]
@@ -387,7 +405,7 @@ pub(crate) fn reload_from_disk(tab: &mut Tab, path: &Path) -> bool {
     tab.crlf = s.contains("\r\n");
     tab.text = (if tab.crlf { s.replace("\r\n", "\n") } else { s }).into();
     tab.saved_text = tab.text.clone();
-    tab.search_highlights.search(&tab.text, &tab.applied.0, tab.applied.1);
+    tab.search_highlights.search(&tab.text, &tab.applied.0, tab.applied.1, tab.applied.2);
     tab.search_highlights.set_revision(tab.text.revision());
     tab.disk_len = bytes.len() as u64;
     tab.dirty = false;
@@ -452,7 +470,9 @@ impl eframe::App for App {
     // event with a Start phase makes egui treat it as direct (unsmoothed) input.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         let dropped_files = std::mem::take(&mut raw_input.dropped_files);
-        if !dropped_files.is_empty() {
+        if !dropped_files.is_empty() && !self.about_open && !self.quit_approved && self.unsaved_prompt.is_none()
+            && self.pending_unsaved_action.is_none() && self.close_after_save.is_none()
+        {
             self.open_dropped_files(dropped_files);
         }
         if !raw_input.events.iter().any(|e| matches!(e, egui::Event::MouseWheel { .. })) {
@@ -476,38 +496,20 @@ impl eframe::App for App {
         save_window(&self.window);
     }
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_close_request(ctx);
         #[cfg(windows)]
-        self.handle_launches();
-        self.tab_shortcuts(ctx);
-        self.close_shortcut(ctx);
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
-            self.browser = None;
-            self.new_tab(None, String::new(), false, 0);
+        if !self.about_open && !self.quit_approved && self.unsaved_prompt.is_none()
+            && self.pending_unsaved_action.is_none() && self.close_after_save.is_none()
+        {
+            self.handle_launches();
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::O)) {
-            self.open_browser();
-        }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) {
-            self.save();
-        }
-        self.view_shortcuts(ctx);
-        self.goto_shortcut(ctx);
-        if ctx.input_mut(|i| {
-            i.consume_key(Modifiers::NONE, Key::F5) | i.consume_key(Modifiers::COMMAND, Key::R)
-        }) {
-            self.reload();
-        }
-        if ctx.input_mut(|i| {
-            i.consume_key(Modifiers::NONE, Key::F4) | i.consume_key(Modifiers::COMMAND, Key::F)
-        }) {
-            self.toggle_filter();
-        }
+        self.handle_shortcuts(ctx);
         let zoom = ctx.input(|i| i.zoom_delta());
         let ui_zoom = ctx.zoom_factor();
         if ctx.input(|i| update_window_state(&mut self.window, i.viewport(), ui_zoom, &mut self.window_zoom)) {
             ctx.request_repaint();
         }
-        if zoom != 1.0 {
+        if !self.about_open && zoom != 1.0 {
             self.font_size = (self.font_size * zoom).clamp(6.0, 96.0);
         }
         if let Err(error) = self.zoom.update(ctx) {
@@ -537,6 +539,45 @@ impl eframe::App for App {
 }
 
 impl App {
+    pub(crate) fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.about_open || self.quit_approved || self.unsaved_prompt.is_some()
+            || self.pending_unsaved_action.is_some() || self.close_after_save.is_some()
+        {
+            return;
+        }
+        self.tab_shortcuts(ctx);
+        self.close_shortcut(ctx);
+        if self.unsaved_prompt.is_some() || self.pending_unsaved_action.is_some() {
+            ctx.request_repaint();
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
+            self.browser = None;
+            self.new_tab(None, String::new(), false, 0);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::O)) {
+            self.open_browser();
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S)) {
+            self.save();
+        }
+        self.view_shortcuts(ctx);
+        self.goto_shortcut(ctx);
+        if ctx.input_mut(|i| {
+            i.consume_key(Modifiers::NONE, Key::F5) | i.consume_key(Modifiers::COMMAND, Key::R)
+        }) {
+            self.request_reload();
+            if self.pending_unsaved_action.is_some() {
+                ctx.request_repaint();
+            }
+        }
+        if self.unsaved_prompt.is_none() && self.pending_unsaved_action.is_none() && ctx.input_mut(|i| {
+            i.consume_key(Modifiers::NONE, Key::F4) | i.consume_key(Modifiers::COMMAND, Key::F)
+        }) {
+            self.toggle_filter();
+        }
+    }
+
     pub(crate) fn view_opacity(&self) -> u8 {
         #[cfg(windows)]
         { self.transparency.opacity() }
@@ -545,9 +586,25 @@ impl App {
     }
 
     pub(crate) fn show_ui(&mut self, root: &mut egui::Ui) {
+        if self.about_open || self.quit_approved || self.unsaved_prompt.is_some() {
+            if self.unsaved_prompt.is_some() {
+                self.prepare_unsaved_prompt(root.ctx());
+            }
+            // The modal backdrop dims the UI; disabling it must not fade the window itself.
+            let opacity = root.opacity();
+            root.disable();
+            root.set_opacity(opacity);
+        }
         #[cfg(windows)]
         let seam_underlay = root.painter().add(egui::Shape::Noop);
-        let menu = egui::Panel::top("menu").show(root, |ui| self.menu_bar(ui));
+        let menu = egui::Panel::top("menu").show(root, |ui| {
+            if self.close_after_save.is_some() {
+                let opacity = ui.opacity();
+                ui.disable();
+                ui.set_opacity(opacity);
+            }
+            self.menu_bar(ui);
+        });
         #[cfg(windows)]
         let mut seams = vec![menu.response.rect.bottom()];
         #[cfg(not(windows))]
@@ -610,9 +667,15 @@ impl App {
         if self.browser.is_none() && self.virtual_status() != shown_status {
             root.ctx().request_repaint();
         }
-        self.about_ui(root.ctx());
-        #[cfg(windows)]
-        self.transparency_ui(root.ctx());
+        self.finish_pending_unsaved_action(root.ctx());
+        if !self.quit_approved && self.unsaved_prompt.is_none() && self.close_after_save.is_none() {
+            #[cfg(windows)]
+            if !self.about_open {
+                self.transparency_ui(root.ctx());
+            }
+            self.about_ui(root.ctx());
+        }
+        self.unsaved_prompt_ui(root.ctx());
     }
 }
 
@@ -696,7 +759,7 @@ impl App {
 
     pub(crate) fn close_shortcut(&mut self, ctx: &egui::Context) {
         if self.browser.is_none() && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::W)) {
-            self.close_tab(self.active);
+            self.request_close_tab(self.active);
         }
     }
 
@@ -748,10 +811,24 @@ impl App {
     }
 
     pub(crate) fn new(cc: &eframe::CreationContext<'_>, file: Option<PathBuf>, tail: bool) -> Self {
+        #[cfg(windows)]
+        let font_error = crate::editor::configure_font(&cc.egui_ctx).err();
         let light_theme = load_light_theme();
         cc.egui_ctx.set_visuals(theme_visuals(light_theme));
         cc.egui_ctx.all_styles_mut(|s| s.scroll_animation = egui::style::ScrollAnimation::none());
         let (zoom, zoom_error) = ZoomState::load(&cc.egui_ctx, recent_file().map(|path| path.with_file_name("zoom.txt")));
+        let unsaved_edits_path = recent_file().map(|path| path.with_file_name("unsaved-edits.txt"));
+        let unsaved_setting = unsaved_edits_path.as_deref()
+            .ok_or_else(|| std::io::Error::other("Cannot determine the application settings directory"))
+            .and_then(load_unsaved_edits);
+        let (unsaved_edits, unsaved_error) = match unsaved_setting {
+            Ok(choice) => (choice, None),
+            Err(error) => (UnsavedEdits::PromptToSave, Some(format!("Cannot restore unsaved edits setting: {error}"))),
+        };
+        let message = match (zoom_error, unsaved_error) {
+            (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+            (a, b) => a.or(b),
+        };
         let mut app = App {
             tabs: Vec::new(),
             active: 0,
@@ -760,7 +837,14 @@ impl App {
             font_size: DEFAULT_FONT_SIZE,
             zoom,
             browser: None,
-            message: zoom_error,
+            unsaved_edits,
+            unsaved_edits_path,
+            unsaved_prompt: None,
+            pending_unsaved_action: None,
+            prompt_needs_focus: false,
+            close_after_save: None,
+            quit_approved: false,
+            message,
             focus_editor: true,
             filter_history: Vec::new(),
             replace_history: Vec::new(),
@@ -771,6 +855,8 @@ impl App {
             transparency: crate::transparency::Transparency::new(),
             light_theme: light_theme,
             about_icon: None,
+            warning_icon: None,
+            question_icon: None,
             edit_menu_open: false,
             clipboard_status: Ok(false),
             #[cfg(windows)]
@@ -790,6 +876,14 @@ impl App {
         }
         if app.tabs.is_empty() {
             app.new_tab(None, String::new(), false, 0);
+        }
+        #[cfg(windows)]
+        if let Some(error) = font_error {
+            let error = format!("Cannot load Consolas; using the default font: {error}");
+            app.message = Some(match app.message.take() {
+                Some(message) => format!("{message}; {error}"),
+                None => error,
+            });
         }
         if let Err(error) = app.background.restore(&cc.egui_ctx) {
             let error = format!("Cannot restore background: {error}");
@@ -832,7 +926,8 @@ impl App {
             filter_text: String::new(),
             replace_text: String::new(),
             case_sensitive: false,
-            applied: (String::new(), false),
+            special_chars: false,
+            applied: (String::new(), false, false),
             focus_filter: false,
             word_wrap: false,
             hidden_chars: false,
@@ -921,7 +1016,7 @@ impl App {
         }
     }
 
-    pub(crate) fn write_tab(&mut self, idx: usize, path: PathBuf) {
+    pub(crate) fn write_tab(&mut self, idx: usize, path: PathBuf) -> bool {
         let path = std::path::absolute(&path).unwrap_or(path);
         let tab = &mut self.tabs[idx];
         let data = if tab.crlf { tab.text.replace('\n', "\r\n") } else { tab.text.clone() };
@@ -934,14 +1029,18 @@ impl App {
                 tab.filter.needs_rescan = true;
                 self.message = None;
                 self.add_recent(path);
+                true
             }
-            Err(e) => self.message = Some(format!("Cannot save {}: {e}", path.display())),
+            Err(e) => {
+                self.message = Some(format!("Cannot save {}: {e}", path.display()));
+                false
+            }
         }
     }
 
     pub(crate) fn save(&mut self) {
         match self.tabs[self.active].path.clone() {
-            Some(p) => self.write_tab(self.active, p),
+            Some(p) => { self.write_tab(self.active, p); }
             None => self.save_as(),
         }
     }
@@ -966,11 +1065,33 @@ impl App {
 
     pub(crate) fn close_browser(&mut self) {
         self.browser = None;
+        self.close_after_save = None;
         self.focus_editor = true;
     }
 
     pub(crate) fn reload(&mut self) {
-        let tab = &mut self.tabs[self.active];
+        let tab = &self.tabs[self.active];
+        if tab.path.is_none() {
+            return;
+        }
+
+        if self.unsaved_edits == UnsavedEdits::PromptToSave && tab.dirty {
+            self.start_unsaved_prompt(UnsavedPrompt::Reload(tab.id));
+            return;
+        }
+        self.reload_tab(self.active);
+    }
+
+    pub(crate) fn request_reload(&mut self) {
+        if self.unsaved_edits == UnsavedEdits::PromptToSave && self.tabs[self.active].path.is_some() {
+            self.pending_unsaved_action = Some(UnsavedPrompt::Reload(self.tabs[self.active].id));
+        } else {
+            self.reload();
+        }
+    }
+
+    fn reload_tab(&mut self, index: usize) {
+        let tab = &mut self.tabs[index];
         let Some(path) = tab.path.clone() else { return };
         if !reload_from_disk(tab, &path) {
             self.message = Some(format!("Cannot reload {}", path.display()));
@@ -1010,7 +1131,7 @@ impl App {
         if !tab.filter_text.is_empty() {
             remember_history(&mut self.replace_history, &tab.replace_text);
         }
-        if let Some(text) = replace_matches(&tab.text, &tab.filter_text, &tab.replace_text, tab.case_sensitive) {
+        if let Some(text) = replace_matches(&tab.text, &tab.filter_text, &tab.replace_text, tab.case_sensitive, tab.special_chars) {
             self.replace_tab_text(text);
             self.update_filter(false);
         }
@@ -1034,8 +1155,8 @@ impl App {
         let tab = &mut self.tabs[self.active];
         let text = tab.filter_text.clone();
         remember_history(&mut self.filter_history, &text);
-        tab.applied = (text, tab.case_sensitive);
-        tab.search_highlights.search(&tab.text, &tab.applied.0, tab.applied.1);
+        tab.applied = (text, tab.case_sensitive, tab.special_chars);
+        tab.search_highlights.search(&tab.text, &tab.applied.0, tab.applied.1, tab.applied.2);
         tab.search_highlights.set_revision(tab.text.revision());
         tab.filter.applied = None;
         self.update_filter(false);
@@ -1056,7 +1177,7 @@ impl App {
         }
         if disk_changed {
             tab.scroll_to_end = true;
-            tab.search_highlights.tailed(&tab.text, &tab.applied.0, tab.applied.1);
+            tab.search_highlights.tailed(&tab.text, &tab.applied.0, tab.applied.1, tab.applied.2);
             tab.search_highlights.set_revision(tab.text.revision());
         }
         if !filter_open {
@@ -1070,14 +1191,29 @@ impl App {
         tab.filter.needs_rescan = false;
         if full {
             tab.filter = FilterState { applied: Some(applied.clone()), ..Default::default() };
-            tab.filter.scan(&tab.text, &applied.0, applied.1);
+            tab.filter.scan(&tab.text, &applied.0, applied.1, applied.2);
         } else if disk_changed {
-            tab.filter.scan(&tab.text, &applied.0, applied.1);
+            tab.filter.scan(&tab.text, &applied.0, applied.1, applied.2);
         }
     }
 
-    // Closing discards unsaved edits; the last tab is replaced by an empty untitled one.
     pub(crate) fn close_tab(&mut self, i: usize) {
+        if self.unsaved_edits == UnsavedEdits::PromptToSave && self.tabs[i].dirty {
+            self.start_unsaved_prompt(UnsavedPrompt::Close(self.tabs[i].id));
+            return;
+        }
+        self.close_tab_now(i);
+    }
+
+    pub(crate) fn request_close_tab(&mut self, i: usize) {
+        if self.unsaved_edits == UnsavedEdits::PromptToSave {
+            self.pending_unsaved_action = Some(UnsavedPrompt::Close(self.tabs[i].id));
+        } else {
+            self.close_tab(i);
+        }
+    }
+
+    fn close_tab_now(&mut self, i: usize) {
         self.tabs.remove(i);
         self.browser = None;
         if self.tabs.is_empty() {
@@ -1086,5 +1222,245 @@ impl App {
             self.active = self.active.saturating_sub(1);
         }
         self.focus_editor = true;
+    }
+
+    pub(crate) fn close_other_tabs(&mut self, keep: usize) {
+        if self.unsaved_edits == UnsavedEdits::PromptToSave
+            && self.tabs.iter().enumerate().any(|(i, tab)| i != keep && tab.dirty)
+        {
+            self.start_unsaved_prompt(UnsavedPrompt::CloseOthers(self.tabs[keep].id));
+            return;
+        }
+        self.close_other_tabs_now(keep);
+    }
+
+    pub(crate) fn request_close_other_tabs(&mut self, keep: usize) {
+        if self.unsaved_edits == UnsavedEdits::PromptToSave {
+            self.pending_unsaved_action = Some(UnsavedPrompt::CloseOthers(self.tabs[keep].id));
+        } else {
+            self.close_other_tabs(keep);
+        }
+    }
+
+    fn close_other_tabs_now(&mut self, keep: usize) {
+        let tab = self.tabs.remove(keep);
+        self.tabs.clear();
+        self.tabs.push(tab);
+        self.active = 0;
+        self.browser = None;
+        self.focus_editor = true;
+    }
+
+    pub(crate) fn set_unsaved_edits(&mut self, choice: UnsavedEdits) {
+        let result = self.unsaved_edits_path.as_deref()
+            .ok_or_else(|| std::io::Error::other("Cannot determine the application settings directory"))
+            .and_then(|path| save_unsaved_edits(path, choice));
+        match result {
+            Ok(()) => {
+                self.unsaved_edits = choice;
+                self.message = None;
+            }
+            Err(error) => self.message = Some(format!("Cannot save unsaved edits setting: {error}")),
+        }
+    }
+
+    fn start_unsaved_prompt(&mut self, prompt: UnsavedPrompt) {
+        self.unsaved_prompt = Some(prompt);
+        self.prompt_needs_focus = true;
+        self.focus_editor = false;
+    }
+
+    pub(crate) fn handle_close_request(&mut self, ctx: &egui::Context) {
+        if ctx.input(|input| input.viewport().close_requested())
+            && !self.quit_approved
+            && self.unsaved_edits == UnsavedEdits::PromptToSave
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if self.unsaved_prompt != Some(UnsavedPrompt::Quit) {
+                self.pending_unsaved_action = Some(UnsavedPrompt::Quit);
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    pub(crate) fn finish_pending_unsaved_action(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.pending_unsaved_action.take() else { return };
+        // Resolve after the editor has applied input from the same frame.
+        ctx.request_repaint();
+        match action {
+            UnsavedPrompt::Close(id) => {
+                if let Some(index) = self.unsaved_tab_index(id) {
+                    self.close_tab(index);
+                }
+            }
+            UnsavedPrompt::CloseOthers(id) => {
+                if let Some(index) = self.unsaved_tab_index(id) {
+                    self.close_other_tabs(index);
+                }
+            }
+            UnsavedPrompt::Reload(id) => {
+                if let Some(index) = self.unsaved_tab_index(id) {
+                    if self.tabs[index].dirty {
+                        self.start_unsaved_prompt(UnsavedPrompt::Reload(id));
+                    } else {
+                        self.reload_tab(index);
+                    }
+                }
+            }
+            UnsavedPrompt::Quit => {
+                if self.tabs.iter().any(|tab| tab.dirty) {
+                    self.start_unsaved_prompt(UnsavedPrompt::Quit);
+                } else {
+                    self.quit_approved = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
+    fn unsaved_tab_index(&mut self, id: u64) -> Option<usize> {
+        let index = self.tabs.iter().position(|tab| tab.id == id);
+        if index.is_none() {
+            self.message = Some("Cannot complete the unsaved edits action: file is no longer open".into());
+        }
+        index
+    }
+
+    fn prepare_unsaved_prompt(&self, ctx: &egui::Context) {
+        if self.prompt_needs_focus {
+            egui::Popup::close_all(ctx);
+            ctx.memory_mut(|memory| {
+                if let Some(id) = memory.focused() {
+                    memory.surrender_focus(id);
+                }
+            });
+        }
+    }
+
+    pub(crate) fn unsaved_prompt_ui(&mut self, ctx: &egui::Context) {
+        let Some(prompt) = self.unsaved_prompt else { return };
+        let message = match prompt {
+            UnsavedPrompt::Close(id) => {
+                let Some(index) = self.unsaved_tab_index(id) else {
+                    self.unsaved_prompt = None;
+                    return;
+                };
+                format!("Save changes to {}?", self.tabs[index].title())
+            }
+            UnsavedPrompt::Reload(_) => "This file has unsaved changes, discard or cancel?".to_owned(),
+            UnsavedPrompt::CloseOthers(_) | UnsavedPrompt::Quit => {
+                let count = self.tabs.iter().filter(|tab| {
+                    tab.dirty && !matches!(prompt, UnsavedPrompt::CloseOthers(id) if tab.id == id)
+                }).count();
+                format!("{count} file(s) have unsaved changes, discard or cancel?")
+            }
+        };
+        self.prepare_unsaved_prompt(ctx);
+        let mut save = false;
+        let mut discard = false;
+        let mut cancel = false;
+        let icon = self.question_icon.get_or_insert_with(|| {
+            load_icon(ctx, "question", include_bytes!("assets/question.png"))
+        });
+        let frame = egui::Frame::window(&ctx.global_style()).inner_margin(0);
+        egui::Modal::new(egui::Id::unique("unsaved_edits_prompt")).frame(frame).show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 32.0).clamp(0.0, 360.0));
+            egui::Frame::NONE
+                .fill(ui.visuals().widgets.open.weak_bg_fill)
+                .inner_margin(egui::Margin::symmetric(12, 6))
+                .show(ui, |ui| {
+                    let size = egui::TextStyle::Heading.resolve(ui.style()).size * 1.3;
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), size + 4.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.heading("Unsaved changes");
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let button = egui::Button::new(egui::RichText::new("×").size(size))
+                                    .frame(false).min_size(egui::vec2(size + 4.0, size + 4.0));
+                                cancel |= ui.add(button).on_hover_text("Close").clicked();
+                            });
+                        },
+                    );
+                });
+            egui::Frame::NONE.inner_margin(12).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if let Ok(icon) = &*icon {
+                        let native = icon.size_vec2();
+                        ui.image((icon.id(), native * (32.0 / native.x.max(native.y))));
+                    }
+                    let text = egui::RichText::new(message).color(ui.visuals().strong_text_color());
+                    ui.add(egui::Label::new(text).wrap());
+                });
+                if let Err(error) = &*icon {
+                    ui.colored_label(Color32::LIGHT_RED, error);
+                }
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    if matches!(prompt, UnsavedPrompt::Close(_)) && ui.button("Save").clicked() {
+                        save = true;
+                    }
+                    if ui.button("Discard changes").clicked() {
+                        discard = true;
+                    }
+                    let response = ui.button("Cancel");
+                    if self.prompt_needs_focus {
+                        response.request_focus();
+                    }
+                    cancel |= response.clicked();
+                });
+            });
+        });
+        self.prompt_needs_focus = false;
+        if cancel || ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.unsaved_prompt = None;
+            self.focus_editor = self.browser.is_none();
+        } else if save {
+            self.unsaved_prompt = None;
+            if let UnsavedPrompt::Close(id) = prompt {
+                if let Some(index) = self.unsaved_tab_index(id) {
+                    if let Some(path) = self.tabs[index].path.clone() {
+                        if self.write_tab(index, path) {
+                            self.close_tab_now(index);
+                        } else {
+                            self.focus_editor = true;
+                        }
+                    } else {
+                        self.select_tab(index);
+                        self.save_as();
+                        self.close_after_save = Some(id);
+                    }
+                }
+            }
+        } else if discard {
+            self.unsaved_prompt = None;
+            match prompt {
+                UnsavedPrompt::Close(id) => {
+                    if let Some(index) = self.unsaved_tab_index(id) {
+                        self.close_tab_now(index);
+                    }
+                }
+                UnsavedPrompt::CloseOthers(id) => {
+                    if let Some(index) = self.unsaved_tab_index(id) {
+                        self.close_other_tabs_now(index);
+                    }
+                }
+                UnsavedPrompt::Reload(id) => {
+                    if let Some(index) = self.unsaved_tab_index(id) {
+                        self.reload_tab(index);
+                    }
+                }
+                UnsavedPrompt::Quit => {
+                    self.quit_approved = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn close_saved_tab(&mut self, id: u64) {
+        if let Some(index) = self.unsaved_tab_index(id) {
+            self.close_tab_now(index);
+        }
     }
 }

@@ -4,6 +4,7 @@ mod app;
 mod background;
 mod document;
 mod editor;
+mod menu_keyboard;
 mod search;
 mod settings;
 mod toolbar;

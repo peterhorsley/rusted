@@ -49,17 +49,30 @@ pub(crate) fn show_wrapped_results(
     let mut jump = None;
     let results = &filter.results;
     let selected = &mut filter.selected;
-    egui::ScrollArea::vertical()
+    let min_height = ui.fonts_mut(|fonts| {
+        fonts.layout_no_wrap(" ".to_owned(), font.clone(), Color32::TRANSPARENT).size().y
+    });
+    let target_offset = filter.preview_wrap_cache.as_ref()
+        .filter(|cache| !tail && (cache.key.font != *font || cache.key.pixels_per_point != ui.ctx().pixels_per_point()))
+        .map(|cache| cache.anchor.min(results.len().saturating_sub(1)) as f32 * min_height);
+    let mut scroll = egui::ScrollArea::vertical()
         .id_salt(("filter_results", tab_id))
         .horizontal_scroll_offset(0.0)
         .auto_shrink([false, false])
         .stick_to_bottom(tail)
-        .animated(false)
-        .show_viewport(ui, |ui, viewport| {
+        .animated(false);
+    if let Some(offset) = target_offset {
+        scroll = scroll.vertical_scroll_offset(offset);
+    }
+    let rubber_band = ui.spacing().scroll.kinetic.rubber_band;
+    if target_offset.is_some() {
+        // The scroll area's previous bounds may be stale after a font change.
+        ui.style_mut().spacing.scroll.kinetic.rubber_band = false;
+    }
+    scroll.show_viewport(ui, |ui, viewport| {
             let width = ui.available_width();
             let padding = ui.spacing().button_padding;
             let spacing = ui.spacing().item_spacing.y;
-            let min_height = ui.spacing().interact_size.y;
             let key = WrapKey {
                 count: results.len(), width, font: font.clone(), hidden, padding,
                 spacing, min_height, pixels_per_point: ui.ctx().pixels_per_point(),
@@ -133,5 +146,6 @@ pub(crate) fn show_wrapped_results(
                 ), Some(egui::Align::TOP));
             }
         });
+    ui.style_mut().spacing.scroll.kinetic.rubber_band = rubber_band;
     jump
 }

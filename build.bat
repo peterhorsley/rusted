@@ -1,1 +1,3 @@
-@cargo build --release
+@echo Building...
+@cargo build --release --quiet
+@echo Done

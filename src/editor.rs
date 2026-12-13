@@ -1,6 +1,33 @@
 use crate::app::Tab;
 use eframe::egui::{self, Color32, Key};
 
+pub(crate) const BOTTOM_PADDING_ROWS: f32 = 2.0;
+
+#[cfg(windows)]
+pub(crate) fn configure_font(ctx: &egui::Context) -> std::io::Result<()> {
+    let root = std::env::var_os("SystemRoot")
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "SystemRoot is not set"))?;
+    load_consolas(ctx, &std::path::Path::new(&root).join("Fonts").join("consola.ttf"))
+}
+
+#[cfg(windows)]
+fn load_consolas(ctx: &egui::Context, path: &std::path::Path) -> std::io::Result<()> {
+    let bytes = std::fs::read(path)
+        .map_err(|error| std::io::Error::new(error.kind(), format!("{}: {error}", path.display())))?;
+    ctx.add_font(egui::FontInsert::new(
+        "Consolas",
+        egui::FontData::from_owned(bytes).tweak(egui::FontTweak {
+            y_offset_factor: 0.1,
+            ..Default::default()
+        }),
+        vec![egui::InsertFontFamily {
+            family: egui::FontFamily::Monospace,
+            priority: egui::FontPriority::Highest,
+        }],
+    ));
+    Ok(())
+}
+
 pub(crate) fn paint_tab_marker(painter: &egui::Painter, x: f32, y: f32, advance_width: f32) {
     let stroke = egui::Stroke::new(1.0, Color32::from_gray(140));
     let cell = advance_width / 4.0;
@@ -67,5 +94,48 @@ pub(crate) fn stop_tail_on_scrollbar(ui: &egui::Ui, tab: &mut Tab, scroll_id: eg
     {
         tab.tail = false;
         tab.scroll_to_end = false;
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn consolas_is_primary_monospace_and_keeps_fallbacks() {
+        let ctx = egui::Context::default();
+        let root = std::env::var_os("SystemRoot").expect("Windows provides SystemRoot");
+        let path = std::path::Path::new(&root).join("Fonts").join("consola.ttf");
+        let expected = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                assert_eq!(configure_font(&ctx).unwrap_err().kind(), error.kind());
+                return;
+            }
+        };
+        configure_font(&ctx).unwrap();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.ctx().fonts(|fonts| {
+                let definitions = fonts.definitions();
+                let monospace = &definitions.families[&egui::FontFamily::Monospace];
+                assert_eq!(monospace[0], "Consolas");
+                assert!(monospace.iter().any(|name| name == "Hack"));
+                assert_eq!(definitions.font_data["Consolas"].bytes(), expected);
+                assert_eq!(definitions.families[&egui::FontFamily::Proportional][0], "Ubuntu-Light");
+            });
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn missing_consolas_reports_path() {
+        let ctx = egui::Context::default();
+        let path = std::env::temp_dir().join(format!(
+            "rusted-missing-font-{}-{}.ttf", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let error = load_consolas(&ctx, &path).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(error.to_string().contains(&path.display().to_string()));
     }
 }

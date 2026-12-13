@@ -701,12 +701,12 @@ fn apply_record(tab: &mut Tab, state: &mut PreviewSelection, record: &EditRecord
     if record.start == 0 && end == tab.text.len() {
         tab.text = inserted.clone().into();
         if tab.search_highlights.active {
-            tab.search_highlights.search(&tab.text, &tab.applied.0, tab.applied.1);
+            tab.search_highlights.search(&tab.text, &tab.applied.0, tab.applied.1, tab.applied.2);
         }
         tab.search_highlights.set_revision(tab.text.revision());
         if tab.filter.applied.as_ref() == Some(&tab.applied) {
             tab.filter = crate::search::FilterState { applied: Some(tab.applied.clone()), ..Default::default() };
-            tab.filter.scan(&tab.text, &tab.applied.0, tab.applied.1);
+            tab.filter.scan(&tab.text, &tab.applied.0, tab.applied.1, tab.applied.2);
         }
     } else {
         let old_revision = tab.text.revision();
@@ -716,14 +716,14 @@ fn apply_record(tab: &mut Tab, state: &mut PreviewSelection, record: &EditRecord
         tab.text.replace_range(record.start..end, inserted);
         tab.search_highlights.virtual_edit(
             &mut tab.text, old_revision, record.start..end, inserted, record.start_line, old_last,
-            &tab.applied.0, tab.applied.1,
+            &tab.applied.0, tab.applied.1, tab.applied.2,
         );
         if tab.filter.applied.as_ref() == Some(&tab.applied) {
             if !tab.applied.0.is_empty() && (!search_was_current || tab.filter.needs_rescan) {
                 tab.filter = crate::search::FilterState { applied: Some(tab.applied.clone()), ..Default::default() };
-                tab.filter.scan(&tab.text, &tab.applied.0, tab.applied.1);
+                tab.filter.scan(&tab.text, &tab.applied.0, tab.applied.1, tab.applied.2);
             } else {
-                tab.filter.virtual_edit(&mut tab.text, record.start_line, old_last, inserted_lines, &tab.applied.0, tab.applied.1);
+                tab.filter.virtual_edit(&mut tab.text, record.start_line, old_last, inserted_lines, &tab.applied.0, tab.applied.1, tab.applied.2);
             }
         }
     }
@@ -983,6 +983,16 @@ pub(crate) fn apply_edits(
     };
     tab.preview.selection = state;
     line
+}
+
+fn scroll_to_caret(ui: &egui::Ui, mut rect: egui::Rect, clip: egui::Rect) {
+    if !clip.contains_rect(rect) {
+        if rect.left() < clip.left() {
+            // The scroll area includes the fixed gutter, but the text clip does not.
+            rect = rect.translate(egui::vec2(ui.clip_rect().left() - clip.left(), 0.0));
+        }
+        ui.scroll_to_rect(rect, None);
+    }
 }
 
 pub(crate) fn show(
@@ -1265,7 +1275,7 @@ pub(crate) fn show(
                             cursor_rect: transform * rect, should_interrupt_composition: false,
                         }));
                         if state.scroll_to_cursor {
-                            if !clip.contains_rect(rect) { ui.scroll_to_rect(rect, None); }
+                            scroll_to_caret(ui, rect, clip);
                             state.scroll_to_cursor = false;
                         }
                     }
@@ -1291,7 +1301,7 @@ pub(crate) fn show(
                             cursor_rect: transform * rect, should_interrupt_composition: false,
                         }));
                         if state.scroll_to_cursor {
-                            if !clip.contains_rect(rect) { ui.scroll_to_rect(rect, None); }
+                            scroll_to_caret(ui, rect, clip);
                             state.scroll_to_cursor = false;
                         }
                     }

@@ -15,6 +15,13 @@ pub(crate) fn test_app() -> App {
         font_size: DEFAULT_FONT_SIZE,
         zoom: ZoomState::load(&egui::Context::default(), None).0,
         browser: None,
+        unsaved_edits: UnsavedEdits::default(),
+        unsaved_edits_path: None,
+        unsaved_prompt: None,
+        pending_unsaved_action: None,
+        prompt_needs_focus: false,
+        close_after_save: None,
+        quit_approved: false,
         message: None,
         focus_editor: true,
         filter_history: Vec::new(),
@@ -26,6 +33,8 @@ pub(crate) fn test_app() -> App {
         transparency: crate::transparency::Transparency::new(),
         light_theme: false,
         about_icon: None,
+        warning_icon: None,
+        question_icon: None,
         edit_menu_open: false,
         clipboard_status: Ok(false),
         #[cfg(windows)]
@@ -138,6 +147,74 @@ fn browser_path_selection_paste_and_live_navigation() {
     std::fs::remove_dir(&first).unwrap();
     std::fs::remove_dir(&second).unwrap();
     std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn browser_enter_opens_existing_file_path_without_editing_it() {
+    let path = std::env::temp_dir().join(format!(
+        "rusted open path-{}-{}.txt", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    std::fs::write(&path, "first\nsecond").unwrap();
+    for (already_open, same_frame) in [(false, false), (false, true), (true, false)] {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        if already_open {
+            app.open_path(path.clone());
+        }
+        let tab_count = app.tabs.len();
+        app.browser = Some(Browser::new(BrowserMode::Open, std::env::temp_dir(), String::new()));
+        browser_frame(&ctx, &mut app, vec![]);
+        let mut events = vec![egui::Event::Paste(path.to_string_lossy().into_owned())];
+        if same_frame {
+            events.push(key_event(Key::Enter, Modifiers::NONE));
+        }
+        browser_frame(&ctx, &mut app, events);
+        if !same_frame {
+            browser_frame(&ctx, &mut app, vec![key_event(Key::Enter, Modifiers::NONE)]);
+        }
+        assert!(app.browser.is_none(), "already_open={already_open}, same_frame={same_frame}");
+        let tab = &app.tabs[app.active];
+        assert_eq!(tab.path.as_deref(), Some(path.as_path()));
+        assert_eq!(tab.text.as_str(), "first\nsecond");
+        assert!(!tab.dirty);
+        assert_eq!(app.tabs.len(), tab_count + usize::from(!already_open));
+        browser_frame(&ctx, &mut app, vec![]);
+        browser_frame(&ctx, &mut app, vec![egui::Event::Text("x".into())]);
+        assert_eq!(app.tabs[app.active].text.as_str(), "xfirst\nsecond");
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn browser_path_tab_missing_path_and_save_as_keep_listing_behavior() {
+    let path = std::env::temp_dir().join(format!(
+        "rusted-path-behavior-{}-{}.txt", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    std::fs::write(&path, "existing").unwrap();
+    for (mode, exists, key) in [
+        (BrowserMode::Open, true, Key::Tab),
+        (BrowserMode::Open, false, Key::Enter),
+        (BrowserMode::SaveAs, true, Key::Enter),
+    ] {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.browser = Some(Browser::new(mode, std::env::temp_dir(), "save.txt".into()));
+        browser_frame(&ctx, &mut app, vec![]);
+        if mode == BrowserMode::SaveAs {
+            ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("browser_path")));
+        }
+        browser_frame(&ctx, &mut app, vec![key_event(Key::A, Modifiers::COMMAND)]);
+        let input = if exists { path.clone() } else { path.with_extension("missing") };
+        browser_frame(&ctx, &mut app, vec![egui::Event::Paste(input.to_string_lossy().into_owned())]);
+        browser_frame(&ctx, &mut app, vec![key_event(key, Modifiers::NONE)]);
+        assert!(app.browser.is_some());
+        assert_eq!(app.browser.as_ref().unwrap().dir_input, input.to_string_lossy());
+        assert!(ctx.memory(|memory| memory.has_focus(egui::Id::unique("browser_table"))));
+        assert_eq!(app.tabs.len(), 1);
+    }
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -1082,6 +1159,143 @@ fn virtual_editing_enter_tab_and_delete_join_lines() {
     frame(&ctx, &mut app, vec![key_event(Key::Backspace, Modifiers::NONE)], false);
     frame(&ctx, &mut app, vec![key_event(Key::Backspace, Modifiers::NONE)], false);
     assert_eq!(app.tabs[0].text, "ab");
+}
+
+#[test]
+fn home_reveals_caret_past_fixed_gutter() {
+    for (modifiers, font_size) in [
+        (Modifiers::NONE, 14.0), (Modifiers::SHIFT, 14.0), (Modifiers::COMMAND, 14.0),
+        (Modifiers::NONE, 30.0),
+    ] {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
+        let mut app = test_app();
+        app.font_size = font_size;
+        app.tabs[0].text = format!("{}\nsecond", "abcdefghij".repeat(150)).into();
+        frame(&ctx, &mut app, vec![], false);
+        frame(&ctx, &mut app, vec![key_event(Key::End, Modifiers::NONE)], false);
+        frame(&ctx, &mut app, vec![], false);
+        let end = frame(&ctx, &mut app, vec![], false);
+        let end_ime = end.platform_output.ime.expect("caret must be rendered");
+        assert!(end_ime.cursor_rect.left() <= end_ime.rect.right() + 1.0);
+        frame(&ctx, &mut app, vec![key_event(Key::Home, modifiers)], false);
+        frame(&ctx, &mut app, vec![], false);
+        let output = frame(&ctx, &mut app, vec![], false);
+        let ime = output.platform_output.ime.expect("caret must be rendered");
+        assert!((ime.cursor_rect.left() - ime.rect.left()).abs() <= 1.0,
+            "caret is hidden behind the gutter: modifiers={modifiers:?}, font_size={font_size}, {ime:?}");
+        let tab = &mut app.tabs[0];
+        assert_eq!(tab.preview.selection.caret_position(&mut tab.text), Some((1, 1)));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn consolas_editor_navigation_and_editing() {
+    for wrap in [false, true] {
+        let ctx = egui::Context::default();
+        if let Err(error) = crate::editor::configure_font(&ctx) {
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
+            eprintln!("Consolas unavailable: {error}");
+            return;
+        }
+        let mut app = test_app();
+        app.tabs[0].word_wrap = wrap;
+        let text = "abcdefghij".repeat(150);
+        app.tabs[0].text = text.clone().into();
+        frame(&ctx, &mut app, vec![], false);
+        frame(&ctx, &mut app, vec![key_event(Key::End, Modifiers::COMMAND)], false);
+        for _ in 0..3 {
+            frame(&ctx, &mut app, vec![], false);
+        }
+        frame(&ctx, &mut app, vec![key_event(Key::Home, Modifiers::COMMAND)], false);
+        frame(&ctx, &mut app, vec![], false);
+        let output = frame(&ctx, &mut app, vec![], false);
+        let ime = output.platform_output.ime.expect("caret must be rendered");
+        assert!(ime.rect.contains_rect(ime.cursor_rect), "wrap={wrap}: {ime:?}");
+        frame(&ctx, &mut app, vec![egui::Event::Text("x".into())], false);
+        assert_eq!(app.tabs[0].text, format!("x{text}"));
+    }
+}
+
+#[test]
+fn enter_at_end_keeps_viewport_stable() {
+    for (wrap, long, scroll_end) in [
+        (false, false, false), (false, false, true), (false, true, false), (false, true, true),
+        (true, false, false), (true, false, true), (true, true, false), (true, true, true),
+    ] {
+        for before_last_char in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
+            let mut app = test_app();
+            app.tabs[0].word_wrap = wrap;
+            let suffix = if long { " long text".repeat(20) } else { String::new() };
+            app.tabs[0].text = (0..100).map(|i| format!("row {i:05}{suffix}\n"))
+                .collect::<String>().trim_end_matches('\n').to_owned().into();
+            frame(&ctx, &mut app, vec![], false);
+            let tab = &mut app.tabs[0];
+            tab.preview.selection.move_to_line(tab.text.revision(), if scroll_end { 99 } else { 0 });
+            tab.scroll_to_end = scroll_end;
+            frame(&ctx, &mut app, vec![], false);
+            frame(&ctx, &mut app, vec![key_event(Key::End, Modifiers::COMMAND)], false);
+            for _ in 0..3 {
+                frame(&ctx, &mut app, vec![], false);
+            }
+            if before_last_char {
+                frame(&ctx, &mut app, vec![key_event(Key::ArrowLeft, Modifiers::NONE)], false);
+            }
+            let position = |output: &egui::FullOutput| {
+                output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text.starts_with("row 00098") => Some(text.pos.y),
+                    _ => None,
+                }).expect("preceding line should remain rendered")
+            };
+            let before_output = frame(&ctx, &mut app, vec![], false);
+            let before = position(&before_output);
+            let ime = before_output.platform_output.ime.expect("caret must be rendered");
+            assert!(ime.rect.bottom() - ime.cursor_rect.bottom() >= ime.cursor_rect.height(),
+                "missing room below caret: wrap={wrap}, long={long}, scroll_end={scroll_end}: {ime:?}");
+            frame(&ctx, &mut app, vec![key_event(Key::Enter, Modifiers::NONE)], false);
+            if before_last_char {
+                assert!(app.tabs[0].text.ends_with(if long { "tex\nt" } else { "0009\n9" }));
+            } else {
+                assert!(app.tabs[0].text.ends_with('\n'));
+            }
+            for step in 0..5 {
+                let output = frame(&ctx, &mut app, vec![], false);
+                let current = position(&output);
+                assert!((current - before).abs() <= 1.0,
+                    "viewport jumped: wrap={wrap}, long={long}, scroll_end={scroll_end}, before_last_char={before_last_char}, {before} -> {current}");
+                if step == 4 {
+                    let ime = output.platform_output.ime.expect("caret must be rendered");
+                    assert!(ime.cursor_rect.top() >= ime.rect.top() - 2.0
+                        && ime.cursor_rect.bottom() <= ime.rect.bottom() + 2.0,
+                        "caret outside viewport: wrap={wrap}, long={long}, before_last_char={before_last_char}: {ime:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn virtual_goto_last_line_remains_visible() {
+    for long in [false, true] {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.focus_editor = false;
+        let suffix = if long { "x".repeat(200) } else { String::new() };
+        app.tabs[0].text = (0..100).map(|i| format!("row {i:05}{suffix}\n"))
+            .collect::<String>().trim_end_matches('\n').to_owned().into();
+        frame(&ctx, &mut app, vec![], false);
+        app.tabs[0].scroll_to_goto = Some(99);
+        let output = frame(&ctx, &mut app, vec![], false);
+        let (bottom, clip) = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text.starts_with("row 00099") =>
+                Some((text.pos.y + text.galley.rect.bottom(), shape.clip_rect)),
+            _ => None,
+        }).expect("last line should be rendered");
+        assert!(bottom <= clip.bottom() + 2.0, "last line clipped: long={long}, bottom={bottom}, clip={clip:?}");
+    }
 }
 
 #[test]
@@ -3610,6 +3824,124 @@ fn find_and_replace_inputs_are_left_aligned() {
 }
 
 #[test]
+fn find_result_spacing_matches_editor_at_different_zoom_levels() {
+    for wrap in [false, true] {
+        for (size, scale, consolas) in [
+            (6.0, 1.0, false), (9.0, 1.25, false), (14.0, 1.0, false), (24.0, 2.0, false),
+            (6.0, 1.0, true), (9.0, 1.25, true), (14.0, 1.0, true), (24.0, 2.0, true),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(scale);
+            #[cfg(windows)]
+            if consolas {
+                if let Err(error) = crate::editor::configure_font(&ctx) {
+                    assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
+                    continue;
+                }
+            }
+            #[cfg(not(windows))]
+            if consolas { continue; }
+            let mut app = test_app();
+            app.font_size = size;
+            app.tabs[0].word_wrap = wrap;
+            app.tabs[0].text = "hit first\nhit second\nhit third".into();
+            app.tabs[0].filter_text = "hit".into();
+            app.tabs[0].filter_open = true;
+            app.apply_search();
+            app.tabs[0].filter.selected = Some(1);
+            let editor = frame(&ctx, &mut app, vec![], false);
+            let find = filter_frame(&ctx, &mut app, vec![]);
+            let position = |output: &egui::FullOutput, label: &str| {
+                output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == label => Some(text.pos.y),
+                    _ => None,
+                }).expect("line should be rendered")
+            };
+            let editor_gap = position(&editor, "hit second") - position(&editor, "hit first");
+            let find_gap = position(&find, "     2  hit second") - position(&find, "     1  hit first");
+            assert!((find_gap - editor_gap).abs() <= 1.0 / scale + 0.01,
+                "wrap={wrap}, size={size}, scale={scale}, consolas={consolas}, editor={editor_gap}, find={find_gap}");
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn highlighted_text_is_centered_in_editor_and_find_rows() {
+    for wrap in [false, true] {
+        for (size, scale) in [(6.0, 1.0), (9.0, 1.25), (14.0, 1.0), (24.0, 2.0), (48.0, 1.25)] {
+            for sample in ["H0@py", "H0@py ÅÉgj"] {
+                let ctx = egui::Context::default();
+                ctx.set_pixels_per_point(scale);
+                if let Err(error) = crate::editor::configure_font(&ctx) {
+                    assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
+                    continue;
+                }
+                let mut app = test_app();
+                app.font_size = size;
+                app.tabs[0].word_wrap = wrap;
+                app.tabs[0].text = format!("{sample}\nother").into();
+                app.tabs[0].filter_text = sample.into();
+                app.tabs[0].filter_open = true;
+                app.apply_search();
+                app.tabs[0].filter.selected = Some(0);
+                let editor = frame(&ctx, &mut app, vec![], false);
+                let find = filter_frame(&ctx, &mut app, vec![]);
+                for (output, label, color) in [
+                    (&editor, sample.to_owned(), HighlightColor::DarkGreen.color()),
+                    (&find, format!("     1  {sample}"), ctx.global_style().visuals.selection.bg_fill),
+                ] {
+                    let text = output.shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.job.text == label => Some(text),
+                        _ => None,
+                    }).expect("highlighted text must be rendered");
+                    let bounds = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                    let background = output.shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Rect(rect) if rect.fill == color && rect.rect.contains(bounds.center()) => Some(rect.rect),
+                        _ => None,
+                    }).expect("highlight must be rendered");
+                    let pixel = 1.0 / scale + 0.01;
+                    if sample == "H0@py" {
+                        assert!((background.center().y - bounds.center().y).abs() <= 2.0 / scale + 0.01,
+                            "text is not centered: wrap={wrap}, size={size}, scale={scale}, label={label:?}, background={background:?}, glyphs={bounds:?}");
+                    }
+                    assert!(bounds.top() >= background.top() - pixel && bounds.bottom() <= background.bottom() + pixel,
+                        "glyphs extend beyond the row: wrap={wrap}, size={size}, scale={scale}, label={label:?}, background={background:?}, glyphs={bounds:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn compact_find_results_select_the_clicked_row() {
+    for wrap in [false, true] {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.font_size = 6.0;
+        app.tabs[0].word_wrap = wrap;
+        app.tabs[0].text = "hit first\nhit second\nhit third".into();
+        app.tabs[0].filter_text = "hit".into();
+        app.tabs[0].filter_open = true;
+        app.apply_search();
+        for (index, label) in ["     1  hit first", "     2  hit second", "     3  hit third"].iter().enumerate() {
+            let output = filter_frame(&ctx, &mut app, vec![]);
+            let pos = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == *label =>
+                    Some(text.pos + text.galley.rect.center().to_vec2()),
+                _ => None,
+            }).expect("result should be rendered");
+            let button = |pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            };
+            filter_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(pos), button(true)]);
+            filter_frame(&ctx, &mut app, vec![button(false)]);
+            assert_eq!(app.tabs[0].filter.selected, Some(index), "wrap={wrap}");
+        }
+    }
+}
+
+#[test]
 fn filter_results_follow_wrap_and_hidden_character_settings() {
     let ctx = egui::Context::default();
     let mut app = test_app();
@@ -3660,7 +3992,8 @@ fn filter_results_follow_wrap_and_hidden_character_settings() {
         egui::Shape::Text(text) if text.galley.job.text == "     2  hit·second¶" => Some(text),
         _ => None,
     }).unwrap();
-    assert!(second.pos.y >= first.pos.y + first.galley.rect.height());
+    assert!((second.pos.y - first.pos.y - first.galley.rect.height()).abs() <= 1.0,
+        "wrapped results should have no extra spacing");
     assert!(output.shapes.iter().any(|shape| matches!(
         &shape.shape, egui::Shape::Text(text) if text.galley.job.text == "     3  hit·last"
     )));
@@ -3991,7 +4324,10 @@ fn preview_wrapped_find_scrollbar_resize_and_scale_preserve_visible_result() {
     let output = run(&mut app);
     assert!(output.shapes.iter().any(|shape| matches!(
         &shape.shape, egui::Shape::Text(text) if text.galley.job.text == result
-    )), "scale change lost result {line}");
+    )), "scale change lost result {line}: {:?}", output.shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.job.text.contains("hit ") => Some(&text.galley.job.text),
+        _ => None,
+    }).take(3).collect::<Vec<_>>());
     let rows = output.shapes.iter().filter_map(|shape| match &shape.shape {
         egui::Shape::Text(text) if text.galley.job.text.contains("hit ") => Some(text),
         _ => None,
@@ -4244,14 +4580,194 @@ fn replace_history_tracks_recent_values_and_selection_does_not_replace() {
 
 #[test]
 fn search_highlighting_handles_unicode_wrap_and_tail_updates() {
-    assert_eq!(match_ranges("İx İX", "i\u{307}x", false), vec![0..3, 4..7]);
-    assert_eq!(match_ranges("Alpha alpha", "alpha", true), vec![6..11]);
-    assert_eq!(match_ranges("RESPONSE response", "response", false), vec![0..8, 9..17]);
-    assert_eq!(match_ranges("abc", "é", false), Vec::new());
+    assert_eq!(match_ranges("İx İX", "i\u{307}x", false, false), vec![0..3, 4..7]);
+    assert_eq!(match_ranges("Alpha alpha", "alpha", true, false), vec![6..11]);
+    assert_eq!(match_ranges("RESPONSE response", "response", false, false), vec![0..8, 9..17]);
+    assert_eq!(match_ranges("abc", "é", false, false), Vec::new());
     let mut highlights = SearchHighlights::default();
-    highlights.search("hit\nother\nhit", "hit", false);
-    highlights.tailed("hit\nother\nhit\nHIT", "hit", false);
+    highlights.search("hit\nother\nhit", "hit", false, false);
+    highlights.tailed("hit\nother\nhit\nHIT", "hit", false, false);
     assert_eq!(highlights.lines.iter().map(|r| r.len()).collect::<Vec<_>>(), vec![1, 0, 1, 1]);
+}
+
+#[test]
+fn special_chars_match_only_line_boundaries() {
+    assert_eq!(match_ranges("^foo$", "^foo$", true, false), vec![0..5]);
+    assert_eq!(match_ranges("Foo bar", "^foo", false, true), vec![0..3]);
+    assert!(match_ranges("xfoo", "^foo", false, true).is_empty());
+    assert_eq!(match_ranges("aaa", "aa$", true, true), vec![1..3]);
+    assert_eq!(match_ranges("Foo", "^foo$", false, true), vec![0..3]);
+    assert!(match_ranges("Foo", "^foo$", true, true).is_empty());
+    assert_eq!(match_ranges("éİ", "i\u{307}$", false, true), vec![2..4]);
+    assert!(match_ranges("İ", "i$", false, true).is_empty());
+    assert_eq!(match_ranges("abc", "^", true, true), vec![0..0]);
+    assert_eq!(match_ranges("abc", "$", true, true), vec![3..3]);
+    assert_eq!(match_ranges("", "^$", true, true), vec![0..0]);
+    assert!(match_ranges("abc", "^$", true, true).is_empty());
+    assert_eq!(match_ranges("", "$^", true, true), vec![0..0]);
+    assert!(match_ranges("abc", "a^bc", true, true).is_empty());
+    assert_eq!(match_ranges("a.b", "^a.b$", true, true), vec![0..3]);
+    assert!(match_ranges("abc", "^a.b$", true, true).is_empty());
+}
+
+#[test]
+fn special_chars_replace_line_boundaries_including_empty_lines() {
+    let text = "alpha\n\nbeta\n";
+    assert_eq!(replace_matches(text, "^", ">", true, true).as_deref(), Some(">alpha\n>\n>beta\n>"));
+    assert_eq!(replace_matches(text, "$", "!", true, true).as_deref(), Some("alpha!\n!\nbeta!\n!"));
+    assert_eq!(replace_matches(text, "^$", "x", true, true).as_deref(), Some("alpha\nx\nbeta\nx"));
+    assert_eq!(replace_matches("", "$", "x", true, true).as_deref(), Some("x"));
+    assert_eq!(replace_matches("aaa", "aa$", "x", true, true).as_deref(), Some("ax"));
+    assert_eq!(replace_matches(text, "^", "", true, true), None);
+    assert_eq!(replace_matches("^foo$", "^foo$", "x", true, false).as_deref(), Some("x"));
+}
+
+#[test]
+fn special_chars_show_zero_width_matches_without_line_background() {
+    for wrap in [false, true] {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.focus_editor = false;
+        app.tabs[0].word_wrap = wrap;
+        app.tabs[0].text = "text\n\n".into();
+        app.tabs[0].filter_text = "$".into();
+        app.tabs[0].special_chars = true;
+        app.tabs[0].highlight_color = HighlightColor::DarkGray;
+        app.apply_search();
+        let output = frame(&ctx, &mut app, vec![], false);
+        let marks = output.shapes.iter().filter(|shape| matches!(
+            &shape.shape, egui::Shape::LineSegment { points, stroke }
+                if stroke.color == Color32::WHITE && points[0].x == points[1].x
+                    && points[1].y - points[0].y > 5.0
+        )).count();
+        assert_eq!(marks, 3, "wrap={wrap}");
+    }
+}
+
+#[test]
+fn special_chars_checkbox_updates_results_tooltip_and_replace() {
+    let ctx = egui::Context::default();
+    ctx.all_styles_mut(|style| style.interaction.tooltip_delay = 0.0);
+    let mut app = test_app();
+    app.tabs[0].filter_open = true;
+    app.tabs[0].text = "^foo$\nFoo\nfoo\nxfoo\nfoox\n\n".into();
+    app.tabs[0].filter_text = "^foo$".into();
+    app.tabs[0].replace_text = "bar".into();
+    app.apply_search();
+    assert_eq!(app.tabs[0].filter.results.iter().map(|r| r.0).collect::<Vec<_>>(), vec![0]);
+    let output = filter_frame(&ctx, &mut app, vec![]);
+    let search_pos = find_label(&output, "Search");
+    let options_pos = find_label(&output, "Options");
+    assert!(options_pos.x > search_pos.x && (options_pos.y - search_pos.y).abs() < 1.0);
+    for label in ["Case sensitive", "Special chars"] {
+        assert!(!output.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Text(text) if text.galley.job.text == label
+        )), "{label} must be inside Options");
+    }
+    let click = |app: &mut App, pos| {
+        let button = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        filter_frame(&ctx, app, vec![egui::Event::PointerMoved(pos), button(true)]);
+        filter_frame(&ctx, app, vec![button(false)]);
+        filter_frame(&ctx, app, vec![])
+    };
+    let output = click(&mut app, options_pos);
+    find_label(&output, "Case sensitive");
+    let pos = find_label(&output, "Special chars");
+    filter_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(pos)]);
+    let mut output = filter_frame(&ctx, &mut app, vec![]);
+    for _ in 0..15 {
+        output = filter_frame(&ctx, &mut app, vec![]);
+    }
+    find_label(&output, "^ matches line start\n$ matches line end");
+    let output = click(&mut app, pos);
+    assert!(app.tabs[0].special_chars);
+    assert_eq!(app.tabs[0].filter.results.iter().map(|r| r.0).collect::<Vec<_>>(), vec![1, 2]);
+    assert_eq!(app.tabs[0].search_highlights.lines.iter().map(|ranges| !ranges.is_empty()).collect::<Vec<_>>(),
+        vec![false, true, true, false, false, false, false]);
+    let case_pos = find_label(&output, "Case sensitive");
+    let output = click(&mut app, case_pos);
+    assert!(app.tabs[0].case_sensitive);
+    assert_eq!(app.tabs[0].filter.results.iter().map(|r| r.0).collect::<Vec<_>>(), vec![2]);
+    let output = click(&mut app, find_label(&output, "Case sensitive"));
+    assert!(!app.tabs[0].case_sensitive);
+    assert_eq!(app.tabs[0].filter.results.iter().map(|r| r.0).collect::<Vec<_>>(), vec![1, 2]);
+    let output = click(&mut app, find_label(&output, "Special chars"));
+    assert!(!app.tabs[0].special_chars);
+    assert_eq!(app.tabs[0].filter.results.iter().map(|r| r.0).collect::<Vec<_>>(), vec![0]);
+    click(&mut app, find_label(&output, "Special chars"));
+    assert!(app.tabs[0].special_chars);
+    assert_eq!(app.tabs[0].filter.results.iter().map(|r| r.0).collect::<Vec<_>>(), vec![1, 2]);
+    let output = click(&mut app, search_pos);
+    assert!(!output.shapes.iter().any(|shape| matches!(
+        &shape.shape, egui::Shape::Text(text) if text.galley.job.text == "Special chars"
+    )), "Options should close when clicking outside");
+    ctx.run_ui(egui::RawInput::default(), |_| app.replace_all()).textures_delta.clear();
+    assert_eq!(app.tabs[0].text.as_str(), "^foo$\nbar\nbar\nxfoo\nfoox\n\n");
+    assert!(app.tabs[0].filter.results.is_empty());
+    frame(&ctx, &mut app, vec![], false);
+    frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)], false);
+    assert_eq!(app.tabs[0].text.as_str(), "^foo$\nFoo\nfoo\nxfoo\nfoox\n\n");
+    assert_eq!(app.tabs[0].filter.results.iter().map(|r| r.0).collect::<Vec<_>>(), vec![1, 2]);
+    app.new_tab(None, "other".into(), false, 0);
+    assert!(!app.tabs[1].special_chars);
+    assert!(!app.tabs[1].case_sensitive);
+}
+
+#[test]
+fn special_chars_follow_edits_and_tailing() {
+    for wrap in [false, true] {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.tabs[0].word_wrap = wrap;
+        app.tabs[0].text = "foo\nfoo\nxfoo".into();
+        app.tabs[0].filter_open = true;
+        app.tabs[0].filter_text = "^foo$".into();
+        app.tabs[0].special_chars = true;
+        app.apply_search();
+        frame(&ctx, &mut app, vec![], false);
+        frame(&ctx, &mut app, vec![egui::Event::Text("x".into())], false);
+        assert_eq!(app.tabs[0].filter.results.iter().map(|r| r.0).collect::<Vec<_>>(), vec![1]);
+        assert!(app.tabs[0].search_highlights.lines[0].is_empty());
+        frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)], false);
+        assert_eq!(app.tabs[0].filter.results.iter().map(|r| r.0).collect::<Vec<_>>(), vec![0, 1]);
+    }
+
+    let path = std::env::temp_dir().join(format!("rusted-special-tail-{}.txt", std::process::id()));
+    std::fs::write(&path, "foo").unwrap();
+    let mut app = test_app();
+    app.tabs[0].path = Some(path.clone());
+    assert!(reload_from_disk(&mut app.tabs[0], &path));
+    app.tabs[0].filter_open = true;
+    app.tabs[0].filter_text = "$".into();
+    app.tabs[0].special_chars = true;
+    app.apply_search();
+    app.tabs[0].tail = true;
+    std::fs::write(&path, "food\n").unwrap();
+    app.update_filter(true);
+    assert_eq!(app.tabs[0].filter.results.iter().map(|r| r.0).collect::<Vec<_>>(), vec![0, 1]);
+    assert_eq!(app.tabs[0].search_highlights.lines, vec![vec![4..4], vec![0..0]]);
+    app.tabs[0].filter_text = "^$".into();
+    app.apply_search();
+    assert_eq!(app.tabs[0].filter.results.iter().map(|r| r.0).collect::<Vec<_>>(), vec![1]);
+    std::fs::write(&path, "food\nbar").unwrap();
+    app.update_filter(true);
+    assert!(app.tabs[0].filter.results.is_empty());
+    std::fs::write(&path, "food\nbar\n").unwrap();
+    app.update_filter(true);
+    assert_eq!(app.tabs[0].filter.results.iter().map(|r| r.0).collect::<Vec<_>>(), vec![2]);
+    assert_eq!(app.tabs[0].search_highlights.lines, vec![vec![], vec![], vec![0..0]]);
+    std::fs::remove_file(path).unwrap();
+
+    let mut empty = test_app();
+    empty.tabs[0].text = String::new().into();
+    empty.tabs[0].filter_open = true;
+    empty.tabs[0].filter_text = "^$".into();
+    empty.tabs[0].special_chars = true;
+    empty.apply_search();
+    assert_eq!(empty.tabs[0].filter.results.iter().map(|r| r.0).collect::<Vec<_>>(), vec![0]);
+    assert_eq!(empty.tabs[0].search_highlights.lines, vec![vec![0..0]]);
 }
 
 fn status_frame(ctx: &egui::Context, app: &mut App) -> egui::FullOutput {
@@ -4821,7 +5337,7 @@ fn about_dialog_stays_centered_when_window_resizes() {
     let ctx = egui::Context::default();
     let mut app = test_app();
     app.about_open = true;
-    for size in [egui::vec2(800.0, 600.0), egui::vec2(1000.0, 700.0)] {
+    for size in [egui::vec2(800.0, 600.0), egui::vec2(1000.0, 700.0), egui::vec2(400.0, 600.0)] {
         for _ in 0..3 {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
@@ -4832,7 +5348,116 @@ fn about_dialog_stays_centered_when_window_resizes() {
         }
         let rect = ctx.memory(|memory| memory.area_rect(egui::Id::unique("about_dialog"))).unwrap();
         assert!(rect.center().distance(egui::pos2(size.x / 2.0, size.y / 2.0)) < 1.0, "{rect:?}");
+        assert!(rect.width() <= size.x - 20.0, "{rect:?}");
     }
+}
+
+#[test]
+fn about_dialog_uses_bold_headings_bright_text_and_warning_icon() {
+    for light in [false, true] {
+        let ctx = egui::Context::default();
+        ctx.set_visuals(theme_visuals(light));
+        let mut app = test_app();
+        app.about_open = true;
+        let mut output = egui::FullOutput::default();
+        for frame in 0..4 {
+            output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 2000.0))),
+                time: Some(frame as f64),
+                ..Default::default()
+            }, |ui| app.about_ui(ui.ctx()));
+            output.textures_delta.clear();
+        }
+        let area = ctx.memory(|memory| memory.area_rect(egui::Id::unique("about_dialog"))).unwrap();
+        assert!((480.0..=505.0).contains(&area.width()), "{area:?}");
+        for label in ["About", "RustEd", "Command-line usage", "Shortcuts", "Unsaved edits", "Total Commander integration"] {
+            let text = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => Some(text),
+                _ => None,
+            }).unwrap_or_else(|| panic!("missing heading {label}: {:?}", output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some((text.galley.job.text.clone(), text.pos)),
+                _ => None,
+            }).collect::<Vec<_>>()));
+            assert_eq!(text.galley.job.sections[0].format.font_id.family, egui::FontFamily::Name("Ubuntu Bold".into()));
+        }
+        if !light {
+            for label in [
+                "About", "RustEd", "Command-line usage", "Shortcuts", "Unsaved edits",
+                "Total Commander integration", "file: Optional file to open", "Ctrl+S",
+            ] {
+                let text = output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == label => Some(text),
+                    _ => None,
+                }).unwrap();
+                let color = text.override_text_color.unwrap_or_else(|| {
+                    let color = text.galley.job.sections[0].format.color;
+                    if color == Color32::PLACEHOLDER { text.fallback_color } else { color }
+                });
+                assert_eq!(color, Color32::WHITE, "{label}");
+            }
+        }
+        let icon = app.warning_icon.as_ref().unwrap().as_ref().unwrap();
+        let rect = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(rect) if rect.brush.as_ref().is_some_and(|brush| brush.fill_texture_id == icon.id()) => Some(rect.rect),
+            egui::Shape::Mesh(mesh) if mesh.texture_id == icon.id() => Some(mesh.calc_bounds()),
+            _ => None,
+        }).expect("warning icon must be drawn");
+        let message = find_label(&output, "RustEd is designed for power users.  When closing a file or quitting the program, by default, all unsaved local edits are automatically discarded, you will not be prompted to 'Save changes'.  Use Ctrl+S to save your changes whenever needed or disable this in the Program menu.");
+        assert!(rect.right() < message.x);
+        assert!((rect.width() / rect.height() - icon.size_vec2().x / icon.size_vec2().y).abs() < 0.01);
+    }
+}
+
+#[test]
+fn about_dialog_blocks_background_and_closes_with_escape_or_button() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    let find = find_label(&output, "Find");
+    let original = app.tabs[0].text.clone();
+    app.about_open = true;
+    for _ in 0..3 {
+        browser_frame(&ctx, &mut app, vec![]);
+    }
+    browser_click(&ctx, &mut app, find);
+    let input = egui::RawInput {
+        events: vec![key_event(Key::N, Modifiers::COMMAND), egui::Event::Text("unexpected".into())],
+        ..Default::default()
+    };
+    ctx.run_ui(input, |ui| {
+        app.handle_shortcuts(ui.ctx());
+        app.show_ui(ui);
+    }).textures_delta.clear();
+    assert!(app.about_open);
+    assert!(!app.tabs[0].filter_open);
+    assert_eq!(app.tabs.len(), 1);
+    assert_eq!(app.tabs[0].text, original);
+    browser_frame(&ctx, &mut app, vec![key_event(Key::Escape, Modifiers::NONE)]);
+    assert!(!app.about_open);
+    app.about_open = true;
+    browser_frame(&ctx, &mut app, vec![]);
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    browser_click(&ctx, &mut app, find_label(&output, "×"));
+    assert!(!app.about_open);
+}
+
+#[test]
+fn about_dialog_preserves_browser_on_enter_and_escape() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.browser = Some(Browser::new(BrowserMode::Open, std::env::temp_dir(), String::new()));
+    browser_frame(&ctx, &mut app, vec![]);
+    app.about_open = true;
+    for _ in 0..3 {
+        browser_frame(&ctx, &mut app, vec![]);
+    }
+    let directory = app.browser.as_ref().unwrap().dir.clone();
+    browser_frame(&ctx, &mut app, vec![key_event(Key::Enter, Modifiers::NONE)]);
+    assert_eq!(app.browser.as_ref().unwrap().dir, directory);
+    assert!(app.about_open);
+    browser_frame(&ctx, &mut app, vec![key_event(Key::Escape, Modifiers::NONE)]);
+    assert!(!app.about_open);
+    assert!(app.browser.is_some());
 }
 
 fn goto_frame(ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>) -> egui::FullOutput {
@@ -4868,16 +5493,293 @@ fn goto_click(ctx: &egui::Context, app: &mut App, pos: egui::Pos2) -> egui::Full
     goto_frame(ctx, app, vec![])
 }
 
+fn menu_key(ctx: &egui::Context, app: &mut App, key: Key, modifiers: Modifiers) -> egui::FullOutput {
+    goto_frame(ctx, app, vec![key_event(key, modifiers)])
+}
+
+fn assert_menu_underline(output: &egui::FullOutput, label: &str, character: char) {
+    let text = output.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.job.text == label => Some(text),
+        _ => None,
+    }).unwrap_or_else(|| panic!("missing menu label {label:?}"));
+    assert!(text.galley.job.sections.iter().any(|section| {
+        section.format.underline.width > 0.0
+            && label[section.byte_range.start.0..section.byte_range.end.0].eq_ignore_ascii_case(&character.to_string())
+    }), "missing {character:?} underline in {label:?}");
+}
+
+#[test]
+fn keyboard_menu_mnemonics_open_and_activate_without_editing_text() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    let original = app.tabs[0].text.clone();
+    goto_frame(&ctx, &mut app, vec![]);
+    let alt = Modifiers { alt: true, ..Modifiers::NONE };
+    let output = goto_frame(&ctx, &mut app, vec![egui::Event::ModifiersChanged(alt)]);
+    for (label, character) in [("File", 'F'), ("Edit", 'E'), ("Program", 'P')] {
+        assert_menu_underline(&output, label, character);
+    }
+    goto_frame(&ctx, &mut app, vec![key_event(Key::F, alt), egui::Event::Text("f".into())]);
+    let output = goto_frame(&ctx, &mut app, vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
+    for (label, character) in [("New", 'N'), ("Open Recent", 'R'), ("Save As", 'A'), ("Reload", 'E'), ("Go to line", 'G')] {
+        assert_menu_underline(&output, label, character);
+    }
+    goto_frame(&ctx, &mut app, vec![key_event(Key::N, Modifiers::NONE), egui::Event::Text("n".into())]);
+    assert_eq!(app.tabs.len(), 2);
+    assert_eq!(app.tabs[0].text, original);
+    assert_eq!(app.tabs[1].text.as_str(), "");
+}
+
+#[test]
+fn keyboard_alt_key_shows_main_menu_underlines_until_released() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    let alt = Modifiers { alt: true, ..Modifiers::NONE };
+    goto_frame(&ctx, &mut app, vec![]);
+    let output = goto_frame(&ctx, &mut app, vec![
+        egui::Event::ModifiersChanged(alt),
+        key_event(Key::AltLeft, alt),
+    ]);
+    for (label, character) in [("File", 'F'), ("Edit", 'E'), ("Program", 'P')] {
+        assert_menu_underline(&output, label, character);
+    }
+    let output = goto_frame(&ctx, &mut app, vec![key_event(Key::F, alt)]);
+    for (label, character) in [("File", 'F'), ("Edit", 'E'), ("Program", 'P')] {
+        assert_menu_underline(&output, label, character);
+    }
+}
+
+#[test]
+fn keyboard_alt_key_tap_enables_menu_navigation() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    let alt = Modifiers { alt: true, ..Modifiers::NONE };
+    goto_frame(&ctx, &mut app, vec![]);
+    goto_frame(&ctx, &mut app, vec![egui::Event::ModifiersChanged(alt), key_event(Key::AltLeft, alt)]);
+    goto_frame(&ctx, &mut app, vec![
+        egui::Event::Key { key: Key::AltLeft, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE },
+        egui::Event::ModifiersChanged(Modifiers::NONE),
+    ]);
+    menu_key(&ctx, &mut app, Key::F, Modifiers::NONE);
+    goto_frame(&ctx, &mut app, vec![]);
+    menu_key(&ctx, &mut app, Key::N, Modifiers::NONE);
+    assert_eq!(app.tabs.len(), 2);
+}
+
+#[test]
+fn keyboard_menu_handles_fast_mnemonic_sequence() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    let alt = Modifiers { alt: true, ..Modifiers::NONE };
+    goto_frame(&ctx, &mut app, vec![]);
+    goto_frame(&ctx, &mut app, vec![
+        key_event(Key::F, alt),
+        egui::Event::ModifiersChanged(Modifiers::NONE),
+        key_event(Key::N, Modifiers::NONE),
+        egui::Event::Text("n".into()),
+    ]);
+    assert_eq!(app.tabs.len(), 2);
+    assert_eq!(app.tabs[1].text.as_str(), "");
+}
+
+#[test]
+fn keyboard_menu_arrows_enter_escape_and_disabled_items() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    let alt = Modifiers { alt: true, ..Modifiers::NONE };
+    goto_frame(&ctx, &mut app, vec![]);
+    goto_frame(&ctx, &mut app, vec![egui::Event::ModifiersChanged(alt), egui::Event::ModifiersChanged(Modifiers::NONE)]);
+    menu_key(&ctx, &mut app, Key::F, Modifiers::NONE);
+    goto_frame(&ctx, &mut app, vec![]);
+    menu_key(&ctx, &mut app, Key::ArrowDown, Modifiers::NONE);
+    goto_frame(&ctx, &mut app, vec![]);
+    menu_key(&ctx, &mut app, Key::Enter, Modifiers::NONE);
+    assert!(app.browser.is_some(), "Down then Enter should select Open");
+
+    menu_key(&ctx, &mut app, Key::E, alt);
+    let original = app.tabs[0].text.clone();
+    menu_key(&ctx, &mut app, Key::D, Modifiers::NONE);
+    assert_eq!(app.tabs[0].text, original, "disabled Delete line must not run");
+    let output = goto_frame(&ctx, &mut app, vec![]);
+    find_label(&output, "Delete line");
+    menu_key(&ctx, &mut app, Key::Escape, Modifiers::NONE);
+    let output = goto_frame(&ctx, &mut app, vec![]);
+    assert!(!output.shapes.iter().any(|shape| matches!(
+        &shape.shape, egui::Shape::Text(text) if text.galley.job.text == "Delete line"
+    )));
+}
+
+#[test]
+fn keyboard_menu_up_wraps_and_alt_bar_navigates_between_menus() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    let alt = Modifiers { alt: true, ..Modifiers::NONE };
+    goto_frame(&ctx, &mut app, vec![]);
+    menu_key(&ctx, &mut app, Key::F, alt);
+    goto_frame(&ctx, &mut app, vec![]);
+    menu_key(&ctx, &mut app, Key::ArrowUp, Modifiers::NONE);
+    goto_frame(&ctx, &mut app, vec![]);
+    menu_key(&ctx, &mut app, Key::Enter, Modifiers::NONE);
+    assert!(app.tabs[0].goto_open, "Up from New should wrap to Go to line");
+
+    app.tabs[0].goto_open = false;
+    goto_frame(&ctx, &mut app, vec![
+        egui::Event::ModifiersChanged(alt),
+        egui::Event::ModifiersChanged(Modifiers::NONE),
+    ]);
+    menu_key(&ctx, &mut app, Key::ArrowRight, Modifiers::NONE);
+    menu_key(&ctx, &mut app, Key::ArrowDown, Modifiers::NONE);
+    let output = goto_frame(&ctx, &mut app, vec![]);
+    find_label(&output, "Undo");
+}
+
+#[test]
+fn keyboard_recent_submenu_opens_selected_file() {
+    let path = std::env::temp_dir().join(format!("rusted-menu-recent-{}.txt", std::process::id()));
+    std::fs::write(&path, "recent content").unwrap();
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.recent.push(path.clone());
+    goto_frame(&ctx, &mut app, vec![]);
+    let alt = Modifiers { alt: true, ..Modifiers::NONE };
+    menu_key(&ctx, &mut app, Key::F, alt);
+    goto_frame(&ctx, &mut app, vec![]);
+    menu_key(&ctx, &mut app, Key::R, Modifiers::NONE);
+    let output = goto_frame(&ctx, &mut app, vec![]);
+    let label = format!("1  {}", path.display());
+    assert_menu_underline(&output, &label, '1');
+    menu_key(&ctx, &mut app, Key::Num1, Modifiers::NONE);
+    assert_eq!(app.tabs[app.active].path.as_deref(), Some(path.as_path()));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn keyboard_enter_opens_recent_without_editing_file() {
+    let path = std::env::temp_dir().join(format!("rusted-menu-enter-{}.txt", std::process::id()));
+    std::fs::write(&path, "recent content").unwrap();
+    for (wrap, already_open) in [(false, false), (false, true), (true, true)] {
+        for activation in [Key::Enter, Key::Space] {
+            let ctx = egui::Context::default();
+            let mut app = test_app();
+            if already_open {
+                app.open_path(path.clone());
+                app.tabs[app.active].word_wrap = wrap;
+            } else {
+                app.recent.push(path.clone());
+            }
+            goto_frame(&ctx, &mut app, vec![]);
+            let alt = Modifiers { alt: true, ..Modifiers::NONE };
+            menu_key(&ctx, &mut app, Key::F, alt);
+            goto_frame(&ctx, &mut app, vec![]);
+            menu_key(&ctx, &mut app, Key::R, Modifiers::NONE);
+            goto_frame(&ctx, &mut app, vec![]);
+            goto_frame(&ctx, &mut app, vec![]);
+            let mut events = vec![key_event(activation, Modifiers::NONE)];
+            if activation == Key::Space {
+                events.push(egui::Event::Text(" ".into()));
+            }
+            goto_frame(&ctx, &mut app, events);
+            goto_frame(&ctx, &mut app, vec![]);
+            let tab = &app.tabs[app.active];
+            assert_eq!(tab.path.as_deref(), Some(path.as_path()));
+            assert_eq!(tab.text.as_str(), "recent content", "wrap={wrap}, already_open={already_open}, activation={activation:?}");
+            assert!(!tab.dirty, "opening a recent file must not mark it dirty");
+            goto_frame(&ctx, &mut app, vec![egui::Event::Text("x".into())]);
+            assert_eq!(app.tabs[app.active].text.as_str(), "xrecent content");
+        }
+    }
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn keyboard_menu_restores_focus_and_supports_other_mnemonics() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    let alt = Modifiers { alt: true, ..Modifiers::NONE };
+    goto_frame(&ctx, &mut app, vec![]);
+    menu_key(&ctx, &mut app, Key::F, alt);
+    goto_frame(&ctx, &mut app, vec![]);
+    menu_key(&ctx, &mut app, Key::G, Modifiers::NONE);
+    assert!(app.tabs[0].goto_open);
+    goto_frame(&ctx, &mut app, vec![egui::Event::Text("2".into())]);
+    assert_eq!(app.tabs[0].goto_text, "2", "Go to line must receive focus");
+
+    app.tabs[0].goto_open = false;
+    app.focus_editor = true;
+    goto_frame(&ctx, &mut app, vec![]);
+    menu_key(&ctx, &mut app, Key::F, alt);
+    goto_frame(&ctx, &mut app, vec![]);
+    menu_key(&ctx, &mut app, Key::Escape, Modifiers::NONE);
+    goto_frame(&ctx, &mut app, vec![egui::Event::Text("x".into())]);
+    assert!(app.tabs[0].text.as_str().contains('x'), "Escape must restore editor focus");
+
+    menu_key(&ctx, &mut app, Key::P, alt);
+    goto_frame(&ctx, &mut app, vec![]);
+    menu_key(&ctx, &mut app, Key::A, Modifiers::NONE);
+    assert!(app.about_open);
+}
+
+#[test]
+fn keyboard_file_menu_save_as_and_reload() {
+    let path = std::env::temp_dir().join(format!("rusted-menu-reload-{}.txt", std::process::id()));
+    std::fs::write(&path, "on disk").unwrap();
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.open_path(path.clone());
+    app.tabs[app.active].text = "modified".into();
+    let alt = Modifiers { alt: true, ..Modifiers::NONE };
+    goto_frame(&ctx, &mut app, vec![]);
+    menu_key(&ctx, &mut app, Key::F, alt);
+    goto_frame(&ctx, &mut app, vec![]);
+    menu_key(&ctx, &mut app, Key::E, Modifiers::NONE);
+    assert_eq!(app.tabs[app.active].text.as_str(), "on disk");
+
+    menu_key(&ctx, &mut app, Key::F, alt);
+    goto_frame(&ctx, &mut app, vec![]);
+    menu_key(&ctx, &mut app, Key::A, alt);
+    assert!(matches!(app.browser.as_ref().map(|browser| browser.mode), Some(BrowserMode::SaveAs)));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn alt_drag_and_altgr_do_not_activate_the_menu() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    goto_frame(&ctx, &mut app, vec![]);
+    let alt = Modifiers { alt: true, ..Modifiers::NONE };
+    let pos = egui::pos2(100.0, 100.0);
+    goto_frame(&ctx, &mut app, vec![
+        egui::Event::ModifiersChanged(alt),
+        egui::Event::PointerMoved(pos),
+        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: alt },
+        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: alt },
+        egui::Event::ModifiersChanged(Modifiers::NONE),
+    ]);
+    goto_frame(&ctx, &mut app, vec![egui::Event::Text("x".into())]);
+    assert!(app.tabs[0].text.as_str().contains('x'));
+    assert_eq!(app.tabs.len(), 1);
+
+    let altgr = Modifiers { alt: true, ctrl: true, command: true, ..Modifiers::NONE };
+    goto_frame(&ctx, &mut app, vec![
+        egui::Event::ModifiersChanged(altgr),
+        key_event(Key::P, altgr),
+        egui::Event::Text("å".into()),
+        egui::Event::ModifiersChanged(Modifiers::NONE),
+    ]);
+    assert!(app.tabs[0].text.as_str().contains('å'), "AltGr text must reach the editor");
+    assert!(!app.tabs[0].filter_open);
+}
+
 #[test]
 fn replace_matches_handles_case_unicode_empty_and_nonoverlapping_matches() {
-    assert_eq!(replace_matches("Foo foo\nfOO\n", "foo", "bar", false).as_deref(), Some("bar bar\nbar\n"));
-    assert_eq!(replace_matches("Foo foo", "foo", "", true).as_deref(), Some("Foo "));
-    assert_eq!(replace_matches("aaaa", "aa", "a", true).as_deref(), Some("aa"));
-    assert_eq!(replace_matches("İ İX", "i\u{307}", "z", false).as_deref(), Some("z zX"));
-    assert_eq!(replace_matches("İ", "\u{307}", "z", false).as_deref(), Some("z"));
-    assert_eq!(replace_matches("abc", "", "x", false), None);
-    assert_eq!(replace_matches("abc", "x", "y", false), None);
-    assert_eq!(replace_matches("abc", "a", "a", true), None);
+    assert_eq!(replace_matches("Foo foo\nfOO\n", "foo", "bar", false, false).as_deref(), Some("bar bar\nbar\n"));
+    assert_eq!(replace_matches("Foo foo", "foo", "", true, false).as_deref(), Some("Foo "));
+    assert_eq!(replace_matches("aaaa", "aa", "a", true, false).as_deref(), Some("aa"));
+    assert_eq!(replace_matches("İ İX", "i\u{307}", "z", false, false).as_deref(), Some("z zX"));
+    assert_eq!(replace_matches("İ", "\u{307}", "z", false, false).as_deref(), Some("z"));
+    assert_eq!(replace_matches("abc", "", "x", false, false), None);
+    assert_eq!(replace_matches("abc", "x", "y", false, false), None);
+    assert_eq!(replace_matches("abc", "a", "a", true, false), None);
 }
 
 #[test]
@@ -5199,6 +6101,7 @@ fn tab_frame(ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>) -> eg
         app.tab_bar(ui);
         ui.separator();
         app.editor_ui(ui);
+        app.finish_pending_unsaved_action(ui.ctx());
     });
     output.textures_delta.clear();
     output
@@ -5583,6 +6486,664 @@ fn tab_context_actions_target_clicked_tab() {
 }
 
 #[test]
+fn unsaved_edits_menu_persists_choice_and_reports_errors() {
+    let path = std::env::temp_dir().join(format!("rusted-unsaved-setting-{}.txt", std::process::id()));
+    assert_eq!(load_unsaved_edits(&path).unwrap(), UnsavedEdits::AutoDiscard);
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.unsaved_edits_path = Some(path.clone());
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    let output = browser_click(&ctx, &mut app, find_label(&output, "Program"));
+    let output = browser_click(&ctx, &mut app, find_label(&output, "Unsaved edits"));
+    find_label(&output, "Auto discard");
+    let output = browser_click(&ctx, &mut app, find_label(&output, "Prompt to save"));
+    assert_eq!(app.unsaved_edits, UnsavedEdits::PromptToSave);
+    assert_eq!(load_unsaved_edits(&path).unwrap(), UnsavedEdits::PromptToSave);
+    let output = browser_click(&ctx, &mut app, find_label(&output, "Program"));
+    let output = browser_click(&ctx, &mut app, find_label(&output, "Unsaved edits"));
+    browser_click(&ctx, &mut app, find_label(&output, "Auto discard"));
+    assert_eq!(app.unsaved_edits, UnsavedEdits::AutoDiscard);
+    assert_eq!(load_unsaved_edits(&path).unwrap(), UnsavedEdits::AutoDiscard);
+    app.unsaved_edits_path = Some(path.join("invalid.txt"));
+    app.set_unsaved_edits(UnsavedEdits::PromptToSave);
+    assert_eq!(app.unsaved_edits, UnsavedEdits::AutoDiscard);
+    assert!(app.message.as_deref().unwrap().starts_with("Cannot save unsaved edits setting:"));
+    std::fs::write(&path, "invalid").unwrap();
+    assert!(load_unsaved_edits(&path).is_err());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn unsaved_edits_menu_supports_keyboard_mnemonics() {
+    let path = std::env::temp_dir().join(format!("rusted-unsaved-keyboard-{}.txt", std::process::id()));
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.unsaved_edits_path = Some(path.clone());
+    let alt = Modifiers { alt: true, ..Modifiers::NONE };
+    goto_frame(&ctx, &mut app, vec![]);
+    menu_key(&ctx, &mut app, Key::P, alt);
+    goto_frame(&ctx, &mut app, vec![]);
+    menu_key(&ctx, &mut app, Key::U, Modifiers::NONE);
+    let output = goto_frame(&ctx, &mut app, vec![]);
+    find_label(&output, "Prompt to save");
+    menu_key(&ctx, &mut app, Key::P, Modifiers::NONE);
+    assert_eq!(app.unsaved_edits, UnsavedEdits::PromptToSave);
+    assert_eq!(load_unsaved_edits(&path).unwrap(), UnsavedEdits::PromptToSave);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn unsaved_edits_close_entry_points_target_the_correct_tab() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.unsaved_edits = UnsavedEdits::PromptToSave;
+    app.tabs[0].path = Some(PathBuf::from("first.txt"));
+    app.tabs[0].dirty = true;
+    app.new_tab(Some(PathBuf::from("second.txt")), "second".into(), false, 0);
+    app.tabs[1].dirty = true;
+    let first = app.tabs[0].id;
+    let second = app.tabs[1].id;
+    tab_context(&ctx, &mut app, "first.txt*", "Close");
+    assert_eq!(app.unsaved_prompt, Some(UnsavedPrompt::Close(first)));
+    app.unsaved_prompt = None;
+    let output = tab_frame(&ctx, &mut app, vec![]);
+    tab_click(&ctx, &mut app, find_label(&output, "first.txt*"), egui::PointerButton::Middle);
+    assert_eq!(app.unsaved_prompt, Some(UnsavedPrompt::Close(first)));
+    app.unsaved_prompt = None;
+    let input = egui::RawInput { events: vec![key_event(Key::W, Modifiers::COMMAND)], ..Default::default() };
+    ctx.run_ui(input, |ui| {
+        app.close_shortcut(ui.ctx());
+        app.finish_pending_unsaved_action(ui.ctx());
+    }).textures_delta.clear();
+    assert_eq!(app.unsaved_prompt, Some(UnsavedPrompt::Close(second)));
+    app.unsaved_prompt = None;
+    tab_context(&ctx, &mut app, "first.txt*", "Close all others");
+    assert_eq!(app.unsaved_prompt, Some(UnsavedPrompt::CloseOthers(first)));
+    assert_eq!(app.tabs.len(), 2);
+}
+
+#[test]
+fn unsaved_edits_close_prompt_is_modal_and_can_cancel_or_discard() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.unsaved_edits = UnsavedEdits::PromptToSave;
+    app.tabs[0].dirty = true;
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    let find_pos = find_label(&output, "Find");
+    let original = app.tabs[0].text.clone();
+    let id = app.tabs[0].id;
+    app.close_tab(0);
+    assert_eq!(app.unsaved_prompt, Some(UnsavedPrompt::Close(id)));
+    browser_frame(&ctx, &mut app, vec![]);
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    find_label(&output, "Save changes to Untitled?");
+    find_label(&output, "Save");
+    find_label(&output, "Discard changes");
+    browser_click(&ctx, &mut app, find_pos);
+    browser_frame(&ctx, &mut app, vec![egui::Event::Text("unexpected".into())]);
+    assert!(!app.tabs[0].filter_open);
+    assert_eq!(app.tabs[0].text, original);
+    browser_frame(&ctx, &mut app, vec![key_event(Key::Escape, Modifiers::NONE)]);
+    assert!(app.unsaved_prompt.is_none());
+    assert_eq!(app.tabs[0].id, id);
+    app.close_tab(0);
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    browser_click(&ctx, &mut app, find_label(&output, "Discard changes"));
+    assert_ne!(app.tabs[0].id, id);
+    assert!(app.tabs[0].text.is_empty());
+}
+
+#[test]
+fn unsaved_edits_modal_has_padded_title_bar_and_close_button() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.unsaved_edits = UnsavedEdits::PromptToSave;
+    app.tabs[0].dirty = true;
+    let id = app.tabs[0].id;
+    app.close_tab(0);
+    browser_frame(&ctx, &mut app, vec![]);
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    let title = find_label(&output, "Unsaved changes");
+    let message = find_label(&output, "Save changes to Untitled?");
+    let cancel = find_label(&output, "Cancel");
+    let close = find_label(&output, "×");
+    assert!(title.y < message.y && message.y + 15.0 < cancel.y);
+    assert!(close.x > title.x && (close.y - title.y).abs() < 5.0);
+    let area = ctx.memory(|memory| memory.area_rect(egui::Id::unique("unsaved_edits_prompt"))).unwrap();
+    let title_shape = output.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.job.text == "Unsaved changes" => Some(text),
+        _ => None,
+    }).unwrap();
+    let title_bounds = title_shape.galley.mesh_bounds.translate(title_shape.pos.to_vec2());
+    let header = output.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Rect(rect) if rect.rect.contains(title_bounds.center())
+            && rect.rect.width() >= area.width() - 4.0 && rect.rect.height() < 70.0 => Some(rect.rect),
+        _ => None,
+    }).unwrap();
+    assert!((title_bounds.center().y - header.center().y).abs() <= 1.5,
+        "title bounds={title_bounds:?}, header={header:?}");
+    let font_size = |label: &str| output.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.job.text == label => text.galley.job.sections.first().map(|section| section.format.font_id.size),
+        _ => None,
+    }).unwrap();
+    assert!(font_size("×") >= font_size("Unsaved changes") * 1.15);
+    assert!(!output.shapes.iter().any(|shape| matches!(
+        &shape.shape, egui::Shape::LineSegment { points, .. }
+            if points[0].y == points[1].y && points[0].y > title.y && points[0].y < message.y
+                && (points[1].x - points[0].x).abs() > area.width() / 2.0
+    )), "dialog should not have a separator below the title bar");
+    let message_left = output.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.job.text == "Save changes to Untitled?" => Some(text.pos.x),
+        _ => None,
+    }).unwrap();
+    assert!(message_left - area.left() >= 10.0, "dialog needs horizontal padding");
+    browser_click(&ctx, &mut app, close);
+    assert!(app.unsaved_prompt.is_none());
+    assert_eq!(app.tabs[0].id, id);
+    assert!(app.tabs[0].dirty);
+}
+
+#[test]
+fn unsaved_edits_modal_counts_only_files_being_discarded() {
+    for (others, expected_others, expected_quit) in [
+        (1, "1 file(s) have unsaved changes, discard or cancel?", "2 file(s) have unsaved changes, discard or cancel?"),
+        (3, "3 file(s) have unsaved changes, discard or cancel?", "4 file(s) have unsaved changes, discard or cancel?"),
+    ] {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.unsaved_edits = UnsavedEdits::PromptToSave;
+        app.tabs[0].dirty = true;
+        for _ in 0..others {
+            app.new_tab(None, "edited".into(), false, 0);
+            app.tabs[app.active].dirty = true;
+        }
+        app.close_other_tabs(0);
+        browser_frame(&ctx, &mut app, vec![]);
+        let output = browser_frame(&ctx, &mut app, vec![]);
+        find_label(&output, expected_others);
+        browser_click(&ctx, &mut app, find_label(&output, "Cancel"));
+        let output = unsaved_quit_frame(&ctx, &mut app, true);
+        find_label(&output, expected_quit);
+    }
+}
+
+#[test]
+fn unsaved_edits_prompts_show_question_icon_and_high_contrast_text() {
+    for light in [false, true] {
+        for action in ["close", "reload", "others", "quit"] {
+            let ctx = egui::Context::default();
+            ctx.set_visuals(theme_visuals(light));
+            let mut app = test_app();
+            app.light_theme = light;
+            app.unsaved_edits = UnsavedEdits::PromptToSave;
+            app.tabs[0].dirty = true;
+            let message = match action {
+                "close" => {
+                    app.close_tab(0);
+                    "Save changes to Untitled?"
+                }
+                "reload" => {
+                    app.tabs[0].path = Some(PathBuf::from("question-icon-test.txt"));
+                    app.reload();
+                    "This file has unsaved changes, discard or cancel?"
+                }
+                "others" => {
+                    app.new_tab(None, "other".into(), false, 0);
+                    app.tabs[1].dirty = true;
+                    app.close_other_tabs(0);
+                    "1 file(s) have unsaved changes, discard or cancel?"
+                }
+                _ => {
+                    unsaved_quit_frame(&ctx, &mut app, true);
+                    "1 file(s) have unsaved changes, discard or cancel?"
+                }
+            };
+            browser_frame(&ctx, &mut app, vec![]);
+            let output = browser_frame(&ctx, &mut app, vec![]);
+            let icon = app.question_icon.as_ref().unwrap().as_ref().unwrap();
+            let icon_id = icon.id();
+            let icon_rect = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Mesh(mesh) if mesh.texture_id == icon_id => Some(mesh.calc_bounds()),
+                egui::Shape::Rect(rect) if rect.brush.as_ref().is_some_and(|brush| brush.fill_texture_id == icon_id) => Some(rect.rect),
+                _ => None,
+            }).expect("question icon must be drawn");
+            let text = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == message => Some(text),
+                _ => None,
+            }).unwrap();
+            let text_rect = text.galley.rect.translate(text.pos.to_vec2());
+            assert!(icon_rect.right() < text_rect.left(), "{action} light={light}");
+            assert!((icon_rect.width() / icon_rect.height() - icon.size_vec2().x / icon.size_vec2().y).abs() < 0.01);
+            let expected = if light { Color32::BLACK } else { Color32::WHITE };
+            assert!(text.galley.job.sections.iter().all(|section| section.format.color == expected));
+            let area = ctx.memory(|memory| memory.area_rect(egui::Id::unique("unsaved_edits_prompt"))).unwrap();
+            assert!(text_rect.right() <= area.right() - 10.0, "{action} light={light}: {text_rect:?}, {area:?}");
+            browser_frame(&ctx, &mut app, vec![]);
+            assert_eq!(app.question_icon.as_ref().unwrap().as_ref().unwrap().id(), icon_id);
+        }
+    }
+}
+
+#[test]
+fn unsaved_edits_prompt_reports_question_icon_errors() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.unsaved_edits = UnsavedEdits::PromptToSave;
+    app.tabs[0].dirty = true;
+    app.question_icon = Some(Err("Cannot load question icon: test error".into()));
+    app.close_tab(0);
+    browser_frame(&ctx, &mut app, vec![]);
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    find_label(&output, "Cannot load question icon: test error");
+    find_label(&output, "Save changes to Untitled?");
+    browser_click(&ctx, &mut app, find_label(&output, "Cancel"));
+    assert!(app.unsaved_prompt.is_none());
+    assert!(app.tabs[0].dirty);
+}
+
+#[cfg(windows)]
+#[test]
+fn unsaved_edits_modal_dims_without_fading_the_window() {
+    fn apply_alpha(alpha: &mut f32, shape: &egui::Shape, point: egui::Pos2) {
+        let source = match shape {
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    apply_alpha(alpha, shape, point);
+                }
+                return;
+            }
+            egui::Shape::Rect(rect) if rect.rect.contains(point) => rect.fill.a(),
+            egui::Shape::Mesh(mesh) if mesh.calc_bounds().contains(point) => {
+                mesh.vertices.first().map_or(0, |vertex| vertex.color.a())
+            }
+            _ => 0,
+        };
+        let source = f32::from(source) / 255.0;
+        *alpha = source + *alpha * (1.0 - source);
+    }
+
+    for transparency in [0, 50, 95] {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.transparency.set_for_test(transparency);
+        app.unsaved_edits = UnsavedEdits::PromptToSave;
+        app.tabs[0].dirty = true;
+        app.tabs[0].filter_open = true;
+        browser_frame(&ctx, &mut app, vec![]);
+        let before = browser_frame(&ctx, &mut app, vec![]);
+        app.close_tab(0);
+        browser_frame(&ctx, &mut app, vec![]);
+        let modal = browser_frame(&ctx, &mut app, vec![]);
+        let backdrop = modal.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(rect) if rect.rect == egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))
+                && rect.fill.r() == 0 && rect.fill.g() == 0 && rect.fill.b() == 0 && rect.fill.a() > 0 =>
+                    Some(f32::from(rect.fill.a()) / 255.0),
+            _ => None,
+        }).expect("modal dimming backdrop");
+        for point in [
+            egui::pos2(700.5, 10.5), egui::pos2(700.5, 150.5),
+            egui::pos2(700.5, 400.5), egui::pos2(700.5, 590.5),
+        ] {
+            let alpha = |output: &egui::FullOutput| {
+                let mut alpha = 0.0;
+                for shape in &output.shapes {
+                    if shape.clip_rect.contains(point) {
+                        apply_alpha(&mut alpha, &shape.shape, point);
+                    }
+                }
+                alpha
+            };
+            let before_alpha = alpha(&before);
+            let expected = backdrop + before_alpha * (1.0 - backdrop);
+            assert!((alpha(&modal) - expected).abs() < 0.01,
+                "transparency={transparency} point={point:?}: before={before_alpha} modal={} expected={expected}", alpha(&modal));
+        }
+    }
+}
+
+#[test]
+fn unsaved_edits_prompt_defaults_to_cancel_for_enter() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.unsaved_edits = UnsavedEdits::PromptToSave;
+    app.tabs[0].dirty = true;
+    let id = app.tabs[0].id;
+    let original = app.tabs[0].text.clone();
+    browser_frame(&ctx, &mut app, vec![]);
+    app.close_tab(0);
+    browser_frame(&ctx, &mut app, vec![]);
+    browser_frame(&ctx, &mut app, vec![]);
+    browser_frame(&ctx, &mut app, vec![key_event(Key::Enter, Modifiers::NONE)]);
+    browser_frame(&ctx, &mut app, vec![]);
+    assert!(app.unsaved_prompt.is_none());
+    assert_eq!(app.tabs[0].id, id);
+    assert_eq!(app.tabs[0].text, original);
+}
+
+#[test]
+fn unsaved_edits_prompt_blocks_global_shortcuts() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.unsaved_edits = UnsavedEdits::PromptToSave;
+    app.tabs[0].dirty = true;
+    let id = app.tabs[0].id;
+    let original = app.tabs[0].text.clone();
+    let input = egui::RawInput {
+        events: vec![key_event(Key::W, Modifiers::COMMAND), key_event(Key::N, Modifiers::COMMAND)],
+        ..Default::default()
+    };
+    ctx.run_ui(input, |ui| {
+        app.handle_shortcuts(ui.ctx());
+        app.show_ui(ui);
+    }).textures_delta.clear();
+    assert_eq!(app.unsaved_prompt, Some(UnsavedPrompt::Close(id)));
+    assert_eq!(app.tabs.len(), 1);
+    let input = egui::RawInput {
+        events: vec![key_event(Key::N, Modifiers::COMMAND), key_event(Key::S, Modifiers::COMMAND)],
+        ..Default::default()
+    };
+    ctx.run_ui(input, |ui| {
+        app.handle_shortcuts(ui.ctx());
+        app.show_ui(ui);
+    }).textures_delta.clear();
+    assert_eq!(app.tabs.len(), 1);
+    assert_eq!(app.tabs[0].text, original);
+    assert!(app.browser.is_none());
+}
+
+#[test]
+fn unsaved_edits_include_edits_received_with_close_reload_or_quit() {
+    let path = std::env::temp_dir().join(format!("rusted-unsaved-same-frame-{}.txt", std::process::id()));
+    std::fs::write(&path, "original").unwrap();
+    for action in ["close", "reload", "quit"] {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.unsaved_edits = UnsavedEdits::PromptToSave;
+        app.tabs[0].path = Some(path.clone());
+        app.tabs[0].text = "original".into();
+        app.tabs[0].saved_text = "original".into();
+        browser_frame(&ctx, &mut app, vec![]);
+        let id = app.tabs[0].id;
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            events: vec![egui::Event::Text("x".into())],
+            ..Default::default()
+        };
+        match action {
+            "close" => input.events.push(key_event(Key::W, Modifiers::COMMAND)),
+            "reload" => input.events.push(key_event(Key::F5, Modifiers::NONE)),
+            _ => input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().events.push(egui::ViewportEvent::Close),
+        }
+        ctx.run_ui(input, |ui| {
+            app.handle_close_request(ui.ctx());
+            app.handle_shortcuts(ui.ctx());
+            app.show_ui(ui);
+        }).textures_delta.clear();
+        assert_eq!(app.tabs[0].id, id, "{action}");
+        assert!(app.tabs[0].dirty, "{action}");
+        assert_eq!(app.tabs[0].text, "xoriginal", "{action}");
+        let expected = match action {
+            "close" => UnsavedPrompt::Close(id),
+            "reload" => UnsavedPrompt::Reload(id),
+            _ => UnsavedPrompt::Quit,
+        };
+        assert_eq!(app.unsaved_prompt, Some(expected), "{action}");
+    }
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.unsaved_edits = UnsavedEdits::PromptToSave;
+    let keep = app.tabs[0].id;
+    app.new_tab(None, "original".into(), false, 0);
+    browser_frame(&ctx, &mut app, vec![]);
+    app.request_close_other_tabs(0);
+    browser_frame(&ctx, &mut app, vec![egui::Event::Text("x".into())]);
+    assert_eq!(app.tabs[1].text, "xoriginal");
+    assert_eq!(app.unsaved_prompt, Some(UnsavedPrompt::CloseOthers(keep)));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn unsaved_edits_save_existing_tab_and_preserve_it_on_failure() {
+    let path = std::env::temp_dir().join(format!("rusted-unsaved-existing-{}.txt", std::process::id()));
+    std::fs::write(&path, "original").unwrap();
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.unsaved_edits = UnsavedEdits::PromptToSave;
+    app.tabs[0].path = Some(path.clone());
+    app.tabs[0].text = "edited".into();
+    app.tabs[0].dirty = true;
+    app.new_tab(None, "other".into(), false, 0);
+    app.close_tab(0);
+    browser_frame(&ctx, &mut app, vec![]);
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    browser_click(&ctx, &mut app, find_label(&output, "Save"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "edited");
+    assert_eq!(app.tabs.len(), 1);
+    assert_eq!(app.tabs[0].text, "other");
+
+    app.tabs[0].path = Some(std::env::temp_dir());
+    app.tabs[0].dirty = true;
+    let id = app.tabs[0].id;
+    app.close_tab(0);
+    browser_frame(&ctx, &mut app, vec![]);
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    browser_click(&ctx, &mut app, find_label(&output, "Save"));
+    assert_eq!(app.tabs[0].id, id);
+    assert!(app.tabs[0].dirty);
+    assert!(app.message.as_deref().unwrap().starts_with("Cannot save "));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn unsaved_edits_save_untitled_cancel_failure_and_success() {
+    let dir = std::env::temp_dir().join(format!("rusted-unsaved-new-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.unsaved_edits = UnsavedEdits::PromptToSave;
+    app.tabs[0].text = "new contents".into();
+    app.tabs[0].dirty = true;
+    let id = app.tabs[0].id;
+    app.new_tab(None, "other".into(), false, 0);
+    app.close_tab(0);
+    browser_frame(&ctx, &mut app, vec![]);
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    browser_click(&ctx, &mut app, find_label(&output, "Save"));
+    assert_eq!(app.close_after_save, Some(id));
+    assert_eq!(app.tabs[app.active].id, id);
+    let input = egui::RawInput {
+        events: vec![key_event(Key::Tab, Modifiers::CTRL), key_event(Key::N, Modifiers::COMMAND)],
+        ..Default::default()
+    };
+    ctx.run_ui(input, |ui| {
+        app.handle_shortcuts(ui.ctx());
+        app.show_ui(ui);
+    }).textures_delta.clear();
+    assert_eq!(app.tabs.len(), 2);
+    assert_eq!(app.tabs[app.active].id, id);
+    assert!(app.browser.is_some());
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    browser_click(&ctx, &mut app, find_label(&output, "Cancel"));
+    assert!(app.close_after_save.is_none());
+    assert!(app.tabs.iter().any(|tab| tab.id == id && tab.dirty));
+
+    app.close_tab(app.active);
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    browser_click(&ctx, &mut app, find_label(&output, "Save"));
+    let browser = app.browser.as_mut().unwrap();
+    browser.go(dir.clone());
+    browser.name = ".".into();
+    browser.focus_name = false;
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    let output = browser_click(&ctx, &mut app, find_label(&output, "Save"));
+    assert_eq!(app.close_after_save, Some(id));
+    assert!(app.browser.as_ref().unwrap().error.as_deref().unwrap().starts_with("Cannot save "));
+    assert!(app.tabs.iter().any(|tab| tab.id == id && tab.dirty));
+    app.browser.as_mut().unwrap().name = "saved.txt".into();
+    browser_click(&ctx, &mut app, find_label(&output, "Save"));
+    assert!(app.browser.is_none());
+    assert!(app.close_after_save.is_none());
+    assert!(app.tabs.iter().all(|tab| tab.id != id));
+    let path = dir.join("saved.txt");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "new contents");
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn unsaved_edits_reload_and_close_others_confirm_only_discarded_tabs() {
+    let path = std::env::temp_dir().join(format!("rusted-unsaved-reload-{}.txt", std::process::id()));
+    std::fs::write(&path, "on disk").unwrap();
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.unsaved_edits = UnsavedEdits::PromptToSave;
+    app.tabs[0].path = Some(path.clone());
+    app.tabs[0].text = "edited".into();
+    app.tabs[0].dirty = true;
+    app.reload();
+    browser_frame(&ctx, &mut app, vec![]);
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    find_label(&output, "This file has unsaved changes, discard or cancel?");
+    browser_click(&ctx, &mut app, find_label(&output, "Cancel"));
+    assert_eq!(app.tabs[0].text, "edited");
+    app.reload();
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    browser_click(&ctx, &mut app, find_label(&output, "Discard changes"));
+    assert_eq!(app.tabs[0].text, "on disk");
+    assert!(!app.tabs[0].dirty);
+
+    app.tabs[0].dirty = true;
+    app.new_tab(None, "second".into(), false, 0);
+    app.close_other_tabs(0);
+    assert!(app.unsaved_prompt.is_none());
+    assert_eq!(app.tabs.len(), 1);
+    app.new_tab(None, "other".into(), false, 0);
+    app.tabs[1].dirty = true;
+    app.close_other_tabs(0);
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    find_label(&output, "1 file(s) have unsaved changes, discard or cancel?");
+    browser_click(&ctx, &mut app, find_label(&output, "Cancel"));
+    assert_eq!(app.tabs.len(), 2);
+    app.close_other_tabs(0);
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    browser_click(&ctx, &mut app, find_label(&output, "Discard changes"));
+    assert_eq!(app.tabs.len(), 1);
+    assert!(app.tabs[0].dirty);
+    std::fs::remove_file(path).unwrap();
+}
+
+fn unsaved_quit_frame(ctx: &egui::Context, app: &mut App, request_close: bool) -> egui::FullOutput {
+    let mut input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+        ..Default::default()
+    };
+    if request_close {
+        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().events.push(egui::ViewportEvent::Close);
+    }
+    let mut output = ctx.run_ui(input, |ui| {
+        app.handle_close_request(ui.ctx());
+        app.show_ui(ui);
+    });
+    output.textures_delta.clear();
+    output
+}
+
+#[test]
+fn unsaved_edits_quit_cancels_native_close_until_confirmed() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.unsaved_edits = UnsavedEdits::PromptToSave;
+    app.new_tab(None, "other".into(), false, 0);
+    app.tabs[0].dirty = true;
+    let output = unsaved_quit_frame(&ctx, &mut app, true);
+    assert!(output.viewport_output[&egui::ViewportId::ROOT].commands.contains(&egui::ViewportCommand::CancelClose));
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    find_label(&output, "1 file(s) have unsaved changes, discard or cancel?");
+    browser_click(&ctx, &mut app, find_label(&output, "Cancel"));
+    assert!(app.unsaved_prompt.is_none());
+    assert_eq!(app.tabs.len(), 2);
+    let output = unsaved_quit_frame(&ctx, &mut app, true);
+    let pos = find_label(&output, "Discard changes");
+    let event = |pressed| egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+    };
+    browser_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(pos), event(true)]);
+    let output = browser_frame(&ctx, &mut app, vec![event(false)]);
+    assert!(output.viewport_output[&egui::ViewportId::ROOT].commands.contains(&egui::ViewportCommand::Close));
+    assert!(app.quit_approved);
+    let output = unsaved_quit_frame(&ctx, &mut app, true);
+    assert!(!output.viewport_output[&egui::ViewportId::ROOT].commands.contains(&egui::ViewportCommand::CancelClose));
+
+    let mut clean = test_app();
+    clean.unsaved_edits = UnsavedEdits::PromptToSave;
+    let clean_ctx = egui::Context::default();
+    browser_frame(&clean_ctx, &mut clean, vec![]);
+    let output = unsaved_quit_frame(&clean_ctx, &mut clean, true);
+    assert!(output.viewport_output[&egui::ViewportId::ROOT].commands.contains(&egui::ViewportCommand::CancelClose));
+    assert!(output.viewport_output[&egui::ViewportId::ROOT].commands.contains(&egui::ViewportCommand::Close));
+    assert!(clean.unsaved_prompt.is_none());
+    let text = clean.tabs[0].text.clone();
+    browser_frame(&clean_ctx, &mut clean, vec![egui::Event::Text("unexpected".into())]);
+    assert_eq!(clean.tabs[0].text, text);
+    let mut automatic = test_app();
+    automatic.tabs[0].dirty = true;
+    let output = unsaved_quit_frame(&egui::Context::default(), &mut automatic, true);
+    assert!(!output.viewport_output[&egui::ViewportId::ROOT].commands.contains(&egui::ViewportCommand::CancelClose));
+}
+
+#[test]
+fn unsaved_edits_quit_during_save_as_can_be_cancelled() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.unsaved_edits = UnsavedEdits::PromptToSave;
+    app.tabs[0].dirty = true;
+    app.close_tab(0);
+    browser_frame(&ctx, &mut app, vec![]);
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    browser_click(&ctx, &mut app, find_label(&output, "Save"));
+    let id = app.tabs[0].id;
+    assert_eq!(app.close_after_save, Some(id));
+    let output = unsaved_quit_frame(&ctx, &mut app, true);
+    assert!(output.viewport_output[&egui::ViewportId::ROOT].commands.contains(&egui::ViewportCommand::CancelClose));
+    browser_frame(&ctx, &mut app, vec![]);
+    browser_frame(&ctx, &mut app, vec![key_event(Key::Escape, Modifiers::NONE)]);
+    assert!(app.unsaved_prompt.is_none());
+    assert_eq!(app.close_after_save, Some(id));
+    assert!(app.browser.is_some());
+    assert!(app.tabs[0].dirty);
+}
+
+#[test]
+fn unsaved_edits_quit_shortcut_reaches_native_confirmation() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.unsaved_edits = UnsavedEdits::PromptToSave;
+    app.tabs[0].dirty = true;
+    browser_frame(&ctx, &mut app, vec![]);
+    let output = browser_frame(&ctx, &mut app, vec![key_event(Key::Q, Modifiers::COMMAND)]);
+    assert!(output.viewport_output[&egui::ViewportId::ROOT].commands.contains(&egui::ViewportCommand::Close));
+    let output = unsaved_quit_frame(&ctx, &mut app, true);
+    assert!(output.viewport_output[&egui::ViewportId::ROOT].commands.contains(&egui::ViewportCommand::CancelClose));
+    assert_eq!(app.unsaved_prompt, Some(UnsavedPrompt::Quit));
+}
+
+#[cfg(windows)]
+#[test]
+fn unsaved_edits_quit_modal_does_not_cancel_transparency_dialog() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.unsaved_edits = UnsavedEdits::PromptToSave;
+    app.tabs[0].dirty = true;
+    app.transparency.open();
+    browser_frame(&ctx, &mut app, vec![]);
+    unsaved_quit_frame(&ctx, &mut app, true);
+    browser_frame(&ctx, &mut app, vec![]);
+    browser_frame(&ctx, &mut app, vec![key_event(Key::Escape, Modifiers::NONE)]);
+    assert!(app.unsaved_prompt.is_none());
+    assert!(app.transparency.dialog.is_some());
+}
+
+#[test]
 fn middle_click_closes_dirty_inactive_and_active_tabs() {
     let ctx = egui::Context::default();
     let mut app = test_app();
@@ -5678,8 +7239,8 @@ fn json_toolbar_formats_active_file_and_supports_undo_redo() {
     app.tabs[0].path = Some(PathBuf::from("first.JSON"));
     app.tabs[0].text = r#"{"x":[1,2]}"#.into();
     app.tabs[0].filter_open = true;
-    app.tabs[0].applied = ("2".into(), false);
-    app.tabs[0].filter.applied = Some(("2".into(), false));
+    app.tabs[0].applied = ("2".into(), false, false);
+    app.tabs[0].filter.applied = Some(("2".into(), false, false));
     app.new_tab(Some(PathBuf::from("other.txt")), "other".into(), false, 0);
     let output = toolbar_frame(&ctx, &mut app, vec![]);
     assert!(!output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == "Format JSON")));
@@ -5690,7 +7251,7 @@ fn json_toolbar_formats_active_file_and_supports_undo_redo() {
     let formatted = "{\n  \"x\": [\n    1,\n    2\n  ]\n}";
     assert_eq!(app.tabs[0].text, formatted);
     assert!(app.tabs[0].dirty);
-    assert_eq!(app.tabs[0].filter.applied, Some(("2".into(), false)));
+    assert_eq!(app.tabs[0].filter.applied, Some(("2".into(), false, false)));
     assert_eq!(app.tabs[1].text, "other");
     app.update_filter(false);
     assert_eq!(app.tabs[0].filter.results[0].0, 3);

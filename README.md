@@ -5,6 +5,9 @@ A minimal, fast, cross-platform GUI text editor written in Rust (egui/eframe).
 UI zoom (Ctrl++/Ctrl+-/Ctrl+0) is remembered between runs, independently of
 the operating system's display scaling.
 
+On Windows the editor uses the installed Consolas font; if it cannot be loaded,
+RustEd reports the error and uses its default font.
+
 ## File browser
 
 The Open browser selects the current directory path for typing or pasting.
@@ -14,8 +17,9 @@ the last valid directory visible. Click a column header to sort, click it again
 to reverse the order, and drag the header dividers to resize columns. Sort order
 and column widths are remembered while RustEd is running. Dates use local time.
 Top goes to the drive list on Windows or the filesystem root elsewhere. Press
-Tab or Enter in the path field to select the first entry; use the arrow keys
-and Enter to navigate or open it. Click an entry to select it, or double-click
+Enter in the Open path field to open an existing file path. Otherwise, Tab or
+Enter selects the first entry; use the arrow keys and Enter to navigate or open
+it. Click an entry to select it, or double-click
 to open it. Use [..] or Backspace in the listing to go to the parent directory
 and Shift+Tab to return from the listing to the path field. Type filename characters
 in the listing to select the first matching name; typing pauses of 500 ms
@@ -224,7 +228,11 @@ show an asterisk. Tabs wrap onto additional rows when they do not fit across
 the window. Hover over a file tab to see its path, last modification time in local time and
 size on disk in bytes. Right-click a tab to close it,
 close all other tabs, or copy its file path. Middle-click also closes a tab.
-Closing a file with Ctrl+W or quitting with Ctrl+Q discards unsaved changes without prompting.
+By default, closing a file with Ctrl+W, reloading it, or quitting with Ctrl+Q
+discards unsaved changes without prompting. Program > Unsaved edits > Prompt to
+save enables confirmation: closing a single file offers Save, Discard changes,
+or Cancel; reloading, closing all other files, and quitting offer Discard changes
+or Cancel. The choice is saved for future launches.
 Use Ctrl+Tab and Ctrl+Shift+Tab to cycle through open tabs.
 Ctrl+mouse wheel zooms the editor text; Ctrl++, Ctrl+- and Ctrl+0 zoom or reset
 the whole UI.
@@ -237,6 +245,10 @@ parameters; place the cursor on a file and click the button.
 
 The Edit menu provides undo, redo, cut, copy and paste. The Program > About
 dialog shows application information, shortcuts and integration instructions.
+Press Alt to show menu mnemonics, then a highlighted letter to open or activate
+an item (for example, Alt+F, N creates a new file). Use Up/Down and Enter to
+choose an item, or Escape to cancel. Recent files and backgrounds have
+numbered or lettered entries for keyboard selection.
 On Windows, Program > Transparency adjusts the editor and Find results
 backgrounds live, without fading text or other controls. The range is 0–95%
 transparency. The non-modal dialog leaves the rest of the app usable. OK saves
@@ -255,6 +267,13 @@ current Find text and case-sensitivity setting. An empty replacement deletes
 matches; an empty Find text does nothing. Replacements can be undone and are
 disabled while tailing. Find and Replace each offer a dropdown of their last
 10 nonempty values, shared across tabs for the current session.
+The Options dropdown beside Search contains Case sensitive and Special chars.
+Enable Special chars to match `^` at the start of a line and `$` at the end,
+for example `^error` or `done$`. Other characters remain literal; turn the
+option off to find literal `^` and `$`. Boundary-only matches are marked with
+a vertical stroke. Replace all also honors these anchors:
+`^` or `$` alone inserts at each line boundary, including the final empty line
+after a trailing newline.
 The Find bar offers five background colors for matching lines, defaulting to Dark Green. Search replaces
 the previous highlights; changing the color updates the current highlights.
 Matching text is white. Edited lines and Find results update immediately.

@@ -11,6 +11,7 @@ use eframe::egui::{self, Color32, FontId, Key, Modifiers};
 pub(crate) struct VirtualPreviewState {
     pub(crate) anchor: usize,
     anchor_row: usize,
+    anchor_fraction: f32,
     pub(crate) was_wrapped: bool,
     wrap: Option<WrapIndex>,
     pub(crate) selection: PreviewSelection,
@@ -83,6 +84,7 @@ impl App {
         let marker_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font, '¶'));
         let gutter_width = char_width * (total.to_string().len().max(3) as f32 + 2.0);
         let area_height = ui.available_height();
+        let bottom_padding = if tab.tail { 0.0 } else { row_height * crate::editor::BOTTOM_PADDING_ROWS };
         let width = (ui.available_width() - gutter_width - ui.spacing().scroll.allocated_width()).max(1.0);
         let color = if self.light_theme { Color32::from_gray(50) } else { Color32::from_gray(212) };
         let hidden = tab.hidden_chars;
@@ -117,7 +119,8 @@ impl App {
             0
         };
         let mut target_offset = if changed {
-            Some((index.prefix(anchor) + anchor_row) as f32 * row_height)
+            Some((index.prefix(anchor) + anchor_row) as f32 * row_height
+                + if preserve_row { tab.preview.anchor_fraction } else { 0.0 })
         } else {
             None
         };
@@ -154,7 +157,7 @@ impl App {
             target_offset = None;
         }
         if let Some(line) = jump {
-            let bottom = (index.prefix(total) as f32 * row_height - area_height).max(0.0);
+            let bottom = (index.prefix(total) as f32 * row_height + bottom_padding - area_height).max(0.0);
             target_offset = Some((index.prefix(line.min(total - 1)) as f32 * row_height).min(bottom));
         }
         let mut scroll = egui::ScrollArea::vertical()
@@ -169,13 +172,20 @@ impl App {
         let focus = std::mem::take(&mut self.focus_editor);
         let mut first_visible = 0;
         let mut first_visible_row = 0;
+        let mut first_visible_fraction = 0.0;
         let mut last_visible = 0;
         let mut actions = Vec::new();
+        let rubber_band = ui.spacing().scroll.kinetic.rubber_band;
+        if target_offset.is_some() {
+            // egui's previous content bounds may be stale after remeasuring wrapped lines.
+            ui.style_mut().spacing.scroll.kinetic.rubber_band = false;
+        }
         let scroll_output = scroll.show_viewport(ui, |ui, viewport| {
             let row = (viewport.min.y / row_height).max(0.0).floor() as usize;
             let first = index.line_at(row);
             first_visible = first;
             first_visible_row = row.saturating_sub(index.prefix(first));
+            first_visible_fraction = viewport.min.y - row as f32 * row_height;
             let mut rows = Vec::new();
             if let Some(lines) = tab.text.preview_lines_from(first) {
                 for (offset, (text, truncated)) in lines.enumerate() {
@@ -192,7 +202,10 @@ impl App {
                     last_visible = line + 1;
                 }
             }
-            ui.set_min_size(egui::vec2(ui.available_width(), index.prefix(total) as f32 * row_height));
+            if last_visible == total && (index.prefix(total) + 1) as f32 * row_height <= viewport.max.y {
+                last_visible += 1;
+            }
+            ui.set_min_size(egui::vec2(ui.available_width(), index.prefix(total) as f32 * row_height + bottom_padding));
             let origin = ui.min_rect().min;
             let clip = ui.clip_rect();
             let text_clip = egui::Rect::from_min_max(
@@ -242,16 +255,18 @@ impl App {
                 );
             }
             if end && jump.is_none() && !drag_scroll {
-                let bottom = origin.y + index.prefix(total) as f32 * row_height;
+                let bottom = origin.y + index.prefix(total) as f32 * row_height + bottom_padding;
                 // Apply the jump after layout so egui uses the new content bounds.
                 ui.scroll_with_delta(egui::vec2(0.0, clip.bottom() - bottom - ui.spacing().item_spacing.y));
             } else if delta != 0.0 {
                 ui.scroll_with_delta(egui::vec2(0.0, delta));
             }
         });
+        ui.style_mut().spacing.scroll.kinetic.rubber_band = rubber_band;
         crate::editor::stop_tail_on_scrollbar(ui, tab, scroll_output.id);
         tab.preview.anchor = first_visible;
         tab.preview.anchor_row = first_visible_row;
+        tab.preview.anchor_fraction = first_visible_fraction;
         if let Some(line) = preview_selection::apply_edits(ui, tab, actions, &mut self.message, &font, width, hidden, self.light_theme) {
             if line < first_visible || line >= last_visible {
                 tab.scroll_to_goto = Some(line);

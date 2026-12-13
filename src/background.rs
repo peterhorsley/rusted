@@ -222,11 +222,11 @@ mod tests {
             return;
         }
         let output = click(&mut app, label(&output, "Background"));
-        for &(name, _) in BACKGROUNDS {
-            label(&output, &friendly_name(name));
+        for (index, &(name, _)) in BACKGROUNDS.iter().enumerate() {
+            label(&output, &crate::menu_keyboard::entry_label(index, &friendly_name(name)).0);
         }
         let (name, _) = BACKGROUNDS.first().expect("a background asset is required for this test");
-        click(&mut app, label(&output, &friendly_name(name)));
+        click(&mut app, label(&output, &crate::menu_keyboard::entry_label(0, &friendly_name(name)).0));
         assert_eq!(app.background.selected(), Some(*name));
         assert_eq!(load_selection(&path).unwrap().as_deref(), Some(*name));
         let output = run(&mut app, vec![]);

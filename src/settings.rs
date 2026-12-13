@@ -4,6 +4,35 @@ use std::path::{Path, PathBuf};
 
 pub(crate) const MAX_RECENT: usize = 10;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum UnsavedEdits {
+    #[default]
+    AutoDiscard,
+    PromptToSave,
+}
+
+pub(crate) fn load_unsaved_edits(path: &Path) -> io::Result<UnsavedEdits> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(UnsavedEdits::default()),
+        Err(error) => return Err(error),
+    };
+    match text.trim() {
+        "auto_discard" => Ok(UnsavedEdits::AutoDiscard),
+        "prompt_to_save" => Ok(UnsavedEdits::PromptToSave),
+        _ => Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid unsaved edits setting")),
+    }
+}
+
+pub(crate) fn save_unsaved_edits(path: &Path, choice: UnsavedEdits) -> io::Result<()> {
+    let parent = path.parent().ok_or_else(|| io::Error::other("Invalid settings path"))?;
+    std::fs::create_dir_all(parent)?;
+    std::fs::write(path, match choice {
+        UnsavedEdits::AutoDiscard => "auto_discard",
+        UnsavedEdits::PromptToSave => "prompt_to_save",
+    })
+}
+
 pub(crate) fn recent_file() -> Option<PathBuf> {
     let base = if cfg!(windows) {
         std::env::var_os("APPDATA").map(PathBuf::from)

@@ -74,6 +74,9 @@ impl App {
         let marker_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font, '¶'));
         let gutter_width = char_width * (total.to_string().len().max(3) as f32 + 2.0);
         let area_height = ui.available_height();
+        let bottom_padding = if tab.tail { 0.0 } else { row_height * crate::editor::BOTTOM_PADDING_ROWS };
+        let content_height = total as f32 * row_height + bottom_padding;
+        let bottom = (content_height - area_height).max(0.0);
         let focused = ui.memory(|memory| memory.has_focus(focus_id));
         let mut delta = 0.0;
         let mut target_offset = None;
@@ -91,7 +94,7 @@ impl App {
                     if input.consume_key(Modifiers::NONE, Key::ArrowDown) { delta -= row_height; }
                     if input.consume_key(Modifiers::COMMAND, Key::Home) { target_offset = Some(0.0); }
                     if input.consume_key(Modifiers::COMMAND, Key::End) {
-                        target_offset = Some((total as f32 * row_height - area_height).max(0.0));
+                        target_offset = Some(bottom);
                     }
                 }
                 if input.consume_key(Modifiers::NONE, Key::PageUp) { delta += area_height; }
@@ -101,11 +104,11 @@ impl App {
         let scroll_end = std::mem::take(&mut tab.scroll_to_end);
         if std::mem::take(&mut tab.scroll_to_highlight) {
             if let Some(line) = tab.highlight {
-                target_offset = Some((line as f32 * row_height - area_height / 2.0).max(0.0));
+                target_offset = Some((line as f32 * row_height - area_height / 2.0).clamp(0.0, bottom));
             }
         }
         if let Some(line) = tab.scroll_to_goto.take() {
-            target_offset = Some((line as f32 * row_height - area_height / 2.0).max(0.0));
+            target_offset = Some((line as f32 * row_height - area_height / 2.0).clamp(0.0, bottom));
         }
         let mut scroll = egui::ScrollArea::both()
             .id_salt(("virtual_scroll", tab.id))
@@ -127,9 +130,10 @@ impl App {
         let mut actions = Vec::new();
         let scroll_output = scroll.show_viewport(ui, |ui, viewport| {
             let first = ((viewport.min.y / row_height).floor() as usize).min(total - 1);
-            let end = ((viewport.max.y / row_height).ceil() as usize + 1).min(total);
+            let visible_end = (viewport.max.y / row_height).ceil() as usize + 1;
+            let end = visible_end.min(total);
             first_visible = first;
-            last_visible = end;
+            last_visible = visible_end;
             let mut max_width = ui.ctx().data_mut(|data| data.get_temp::<f32>(width_id).unwrap_or(0.0));
             let mut rows = Vec::new();
             if let Some(lines) = tab.text.preview_lines_from(first) {
@@ -143,7 +147,7 @@ impl App {
             ui.ctx().data_mut(|data| data.insert_temp(width_id, max_width));
             ui.set_min_size(egui::vec2(
                 (gutter_width + max_width).max(ui.available_width()),
-                total as f32 * row_height,
+                content_height,
             ));
             let origin = ui.min_rect().min;
             let clip = ui.clip_rect();
@@ -198,7 +202,7 @@ impl App {
                 );
             }
             if scroll_end && !drag_scroll {
-                let bottom = origin.y + total as f32 * row_height;
+                let bottom = origin.y + content_height;
                 // Apply the jump after layout so egui uses the new content bounds.
                 ui.scroll_with_delta(egui::vec2(viewport.min.x, clip.bottom() - bottom - ui.spacing().item_spacing.y));
             } else if delta != 0.0 {

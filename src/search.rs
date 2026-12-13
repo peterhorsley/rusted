@@ -1,5 +1,6 @@
 use eframe::egui::{self, Color32, FontId};
 use crate::virtual_filter::PreviewFilterWrapCache;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -58,43 +59,120 @@ impl HighlightColor {
     }
 }
 
-pub(crate) fn match_ranges(line: &str, pattern: &str, case: bool) -> Vec<std::ops::Range<usize>> {
-    if pattern.is_empty() {
-        return Vec::new();
-    }
-    if case {
-        return line.match_indices(pattern).map(|(start, s)| start..start + s.len()).collect();
-    }
-    let lower = line.to_lowercase();
-    let needle = pattern.to_lowercase();
-    if line.is_ascii() {
-        return lower.match_indices(&needle).map(|(start, s)| start..start + s.len()).collect();
-    }
-    let mut boundaries = Vec::new();
-    let mut offset = 0;
-    for (index, ch) in line.char_indices() {
-        let next = offset + ch.to_lowercase().map(char::len_utf8).sum::<usize>();
-        boundaries.push((offset, next, index, index + ch.len_utf8()));
-        offset = next;
-    }
-    lower.match_indices(&needle).filter_map(|(start, s)| {
-        let end = start + s.len();
-        let first = boundaries.get(boundaries.partition_point(|(_, to, _, _)| *to <= start))?;
-        let last = boundaries.get(boundaries.partition_point(|(_, to, _, _)| *to < end))?;
-        Some(first.2..last.3)
-    }).collect()
+struct LineMatcher<'a> {
+    needle: Cow<'a, str>,
+    case: bool,
+    start: bool,
+    end: bool,
+    active: bool,
+    impossible: bool,
 }
 
-pub(crate) fn replace_matches(text: &str, pattern: &str, replacement: &str, case: bool) -> Option<String> {
-    if pattern.is_empty() {
+impl<'a> LineMatcher<'a> {
+    fn new(pattern: &'a str, case: bool, special: bool) -> Self {
+        let mut start = false;
+        let mut end = false;
+        let mut impossible = false;
+        let mut literal = pattern;
+        if special {
+            let first = pattern.char_indices().find(|(_, ch)| !matches!(ch, '^' | '$'));
+            if let Some((first, _)) = first {
+                let (last, ch) = pattern.char_indices().rfind(|(_, ch)| !matches!(ch, '^' | '$'))
+                    .expect("a literal character exists");
+                let prefix = &pattern[..first];
+                let suffix = &pattern[last + ch.len_utf8()..];
+                literal = &pattern[first..last + ch.len_utf8()];
+                start = prefix.contains('^');
+                end = suffix.contains('$');
+                impossible = prefix.contains('$') || suffix.contains('^') || literal.contains(['^', '$']);
+            } else {
+                literal = "";
+                start = pattern.contains('^');
+                end = pattern.contains('$');
+            }
+        }
+        let needle = if case { Cow::Borrowed(literal) } else { Cow::Owned(literal.to_lowercase()) };
+        Self { needle, case, start, end, active: !pattern.is_empty(), impossible }
+    }
+
+    fn normalized_matches(&self, line: &str) -> bool {
+        if !self.active || self.impossible {
+            return false;
+        }
+        match (self.start, self.end) {
+            (true, true) => line == self.needle,
+            (true, false) => line.starts_with(self.needle.as_ref()),
+            (false, true) => line.ends_with(self.needle.as_ref()),
+            (false, false) => line.contains(self.needle.as_ref()),
+        }
+    }
+
+    fn matches(&self, line: &str) -> bool {
+        if !self.active || self.impossible {
+            return false;
+        }
+        if self.case {
+            self.normalized_matches(line)
+        } else {
+            self.normalized_matches(&line.to_lowercase())
+        }
+    }
+
+    fn ranges(&self, line: &str) -> Vec<std::ops::Range<usize>> {
+        if !self.active || self.impossible {
+            return Vec::new();
+        }
+        let normalized = if self.case { Cow::Borrowed(line) } else { Cow::Owned(line.to_lowercase()) };
+        if !self.normalized_matches(&normalized) {
+            return Vec::new();
+        }
+        let positions = if self.start {
+            vec![0..self.needle.len()]
+        } else if self.end {
+            vec![normalized.len() - self.needle.len()..normalized.len()]
+        } else {
+            normalized.match_indices(self.needle.as_ref()).map(|(start, text)| start..start + text.len()).collect()
+        };
+        if self.case || line.is_ascii() {
+            return positions;
+        }
+        if self.needle.is_empty() {
+            let position = if self.start { 0 } else { line.len() };
+            return vec![position..position];
+        }
+        let mut boundaries = Vec::new();
+        let mut offset = 0;
+        for (index, ch) in line.char_indices() {
+            let next = offset + ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+            boundaries.push((offset, next, index, index + ch.len_utf8()));
+            offset = next;
+        }
+        positions.into_iter().filter_map(|range| {
+            let first = boundaries.get(boundaries.partition_point(|(_, to, _, _)| *to <= range.start))?;
+            let last = boundaries.get(boundaries.partition_point(|(_, to, _, _)| *to < range.end))?;
+            Some(first.2..last.3)
+        }).collect()
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn match_ranges(line: &str, pattern: &str, case: bool, special: bool) -> Vec<std::ops::Range<usize>> {
+    LineMatcher::new(pattern, case, special).ranges(line)
+}
+
+pub(crate) fn replace_matches(text: &str, pattern: &str, replacement: &str, case: bool, special: bool) -> Option<String> {
+    let matcher = LineMatcher::new(pattern, case, special);
+    if !matcher.active || matcher.impossible {
         return None;
     }
     let mut output = String::with_capacity(text.len());
     let mut changed = false;
-    for line in text.split_inclusive('\n') {
-        let content = line.strip_suffix('\n').unwrap_or(line);
+    for (index, content) in text.split('\n').enumerate() {
+        if index > 0 {
+            output.push('\n');
+        }
         let mut start = 0;
-        for range in match_ranges(content, pattern, case) {
+        for range in matcher.ranges(content) {
             if range.start < start {
                 continue;
             }
@@ -103,7 +181,7 @@ pub(crate) fn replace_matches(text: &str, pattern: &str, replacement: &str, case
             changed |= &content[range.clone()] != replacement;
             start = range.end;
         }
-        output.push_str(&line[start..]);
+        output.push_str(&content[start..]);
     }
     changed.then_some(output)
 }
@@ -190,30 +268,39 @@ impl<'a> PreviewHighlights<'a> {
     pub(crate) fn paint_background(
         &self, ui: &egui::Ui, lines: &[crate::preview_selection::DisplayedLine], clip: egui::Rect,
     ) {
-        let Some(color) = self.background else { return };
         let painter = ui.painter().with_clip_rect(clip);
         for line in lines {
-            if self.matches(line.line).is_empty() {
+            let matches = self.matches(line.line);
+            if matches.is_empty() {
                 continue;
             }
-            let first = line.galley.rows.partition_point(|row| line.pos.y + row.rect().bottom() < clip.top());
-            for row in &line.galley.rows[first..] {
-                let y = line.pos.y + row.rect().top();
-                if y > clip.bottom() { break; }
-                painter.rect_filled(
-                    egui::Rect::from_min_max(egui::pos2(clip.left(), y), egui::pos2(clip.right(), y + row.rect().height())),
-                    0.0, color,
-                );
-            }
-            if line.newline_wraps {
-                let y = line.pos.y + line.galley.size().y;
-                let height = line.galley.rows[0].rect().height();
-                if y <= clip.bottom() && y + height >= clip.top() {
+            if let Some(color) = self.background {
+                let first = line.galley.rows.partition_point(|row| line.pos.y + row.rect().bottom() < clip.top());
+                for row in &line.galley.rows[first..] {
+                    let y = line.pos.y + row.rect().top();
+                    if y > clip.bottom() { break; }
                     painter.rect_filled(
-                        egui::Rect::from_min_max(egui::pos2(clip.left(), y), egui::pos2(clip.right(), y + height)),
+                        egui::Rect::from_min_max(egui::pos2(clip.left(), y), egui::pos2(clip.right(), y + row.rect().height())),
                         0.0, color,
                     );
                 }
+                if line.newline_wraps {
+                    let y = line.pos.y + line.galley.size().y;
+                    let height = line.galley.rows[0].rect().height();
+                    if y <= clip.bottom() && y + height >= clip.top() {
+                        painter.rect_filled(
+                            egui::Rect::from_min_max(egui::pos2(clip.left(), y), egui::pos2(clip.right(), y + height)),
+                            0.0, color,
+                        );
+                    }
+                }
+            }
+            for range in matches.iter().filter(|range| range.is_empty() && range.start <= line.text_len) {
+                let text = &line.galley.job.text;
+                let index = text[..range.start].chars().count();
+                let cursor = egui::text::CCursor { index: index.into(), prefer_next_row: false };
+                let rect = line.galley.pos_from_cursor(cursor).translate(line.pos.to_vec2());
+                painter.line_segment([rect.left_top(), rect.left_bottom()], egui::Stroke::new(1.0, search_colors(self.light).1));
             }
         }
     }
@@ -236,12 +323,13 @@ impl SearchHighlights {
         self.revision == Some(revision)
     }
 
-    pub(crate) fn search(&mut self, text: &str, pattern: &str, case: bool) {
+    pub(crate) fn search(&mut self, text: &str, pattern: &str, case: bool, special: bool) {
         self.revision = None;
         self.active = !pattern.is_empty();
         if self.active {
+            let matcher = LineMatcher::new(pattern, case, special);
             self.snapshot = text.to_owned();
-            self.lines = text.split('\n').map(|line| match_ranges(line, pattern, case)).collect();
+            self.lines = text.split('\n').map(|line| matcher.ranges(line)).collect();
         } else {
             self.snapshot.clear();
             self.lines.clear();
@@ -251,41 +339,43 @@ impl SearchHighlights {
     pub(crate) fn virtual_edit(
         &mut self, doc: &mut crate::document::DocumentText, old_revision: u64,
         range: std::ops::Range<usize>, replacement: &str, first: usize, old_last: usize,
-        pattern: &str, case: bool,
+        pattern: &str, case: bool, special: bool,
     ) {
         if !self.active {
             self.set_revision(doc.revision());
             return;
         }
         if !self.is_current(old_revision) {
-            self.search(doc, pattern, case);
+            self.search(doc, pattern, case, special);
             self.set_revision(doc.revision());
             return;
         }
         self.snapshot.replace_range(range, replacement);
         let last = first + replacement.bytes().filter(|byte| *byte == b'\n').count();
         let mut lines = Vec::new();
+        let matcher = LineMatcher::new(pattern, case, special);
         for line in first..=last {
             let range = doc.line_range(line).expect("edited line exists");
-            lines.push(match_ranges(&doc[range], pattern, case));
+            lines.push(matcher.ranges(&doc[range]));
         }
         self.lines.splice(first..old_last + 1, lines);
         self.set_revision(doc.revision());
     }
 
-    pub(crate) fn tailed(&mut self, text: &str, pattern: &str, case: bool) {
+    pub(crate) fn tailed(&mut self, text: &str, pattern: &str, case: bool, special: bool) {
         self.revision = None;
         if !self.active {
             return;
         }
         if !text.starts_with(&self.snapshot) {
-            self.search(text, pattern, case);
+            self.search(text, pattern, case, special);
             return;
         }
         let start = self.snapshot.rfind('\n').map_or(0, |i| i + 1);
         let line = self.snapshot[..start].bytes().filter(|b| *b == b'\n').count();
         self.lines.truncate(line);
-        self.lines.extend(text[start..].split('\n').map(|s| match_ranges(s, pattern, case)));
+        let matcher = LineMatcher::new(pattern, case, special);
+        self.lines.extend(text[start..].split('\n').map(|s| matcher.ranges(s)));
         self.snapshot = text.to_owned();
     }
 }
@@ -297,7 +387,7 @@ pub(crate) struct FilterState {
     // Byte offset and line number of the first line not yet fully scanned.
     pub(crate) offset: usize,
     pub(crate) line: usize,
-    pub(crate) applied: Option<(String, bool)>,
+    pub(crate) applied: Option<(String, bool, bool)>,
     pub(crate) selected: Option<usize>,
     pub(crate) needs_rescan: bool,
     pub(crate) preview_wrap_cache: Option<PreviewFilterWrapCache>,
@@ -306,7 +396,7 @@ pub(crate) struct FilterState {
 impl FilterState {
     pub(crate) fn virtual_edit(
         &mut self, doc: &mut crate::document::DocumentText, first: usize, old_last: usize,
-        inserted_lines: usize, pattern: &str, case: bool,
+        inserted_lines: usize, pattern: &str, case: bool, special: bool,
     ) {
         self.preview_wrap_cache = None;
         self.selected = None;
@@ -314,11 +404,11 @@ impl FilterState {
         let end = self.results.partition_point(|entry| entry.0 <= old_last);
         let total = doc.line_count();
         let mut matches = Vec::new();
-        let needle = if case { pattern.to_owned() } else { pattern.to_lowercase() };
+        let matcher = LineMatcher::new(pattern, case, special);
         for line in first..=first + inserted_lines {
             let range = doc.line_range(line).expect("edited line exists");
             let text = &doc[range];
-            if !needle.is_empty() && if case { text.contains(&needle) } else { text.to_lowercase().contains(&needle) } {
+            if matcher.matches(text) {
                 matches.push((line, text.to_owned(), line + 1 < total));
             }
         }
@@ -332,7 +422,7 @@ impl FilterState {
         self.needs_rescan = false;
     }
 
-    pub(crate) fn scan(&mut self, text: &str, pat: &str, case: bool) {
+    pub(crate) fn scan(&mut self, text: &str, pat: &str, case: bool, special: bool) {
         self.preview_wrap_cache = None;
         let keep = self.line;
         let retained = self.results.partition_point(|r| r.0 < keep);
@@ -342,17 +432,15 @@ impl FilterState {
             self.offset = 0;
             self.line = 0;
         }
-        let needle = if case { pat.to_owned() } else { pat.to_lowercase() };
+        let matcher = LineMatcher::new(pat, case, special);
         let (mut off, mut line) = (self.offset, self.line);
-        while off < text.len() {
+        while off <= text.len() {
             let rest = &text[off..];
             let (l, terminated) = match rest.find('\n') {
                 Some(i) => (&rest[..i], true),
                 None => (rest, false),
             };
-            let hit = !needle.is_empty()
-                && if case { l.contains(&needle) } else { l.to_lowercase().contains(&needle) };
-            if hit {
+            if matcher.matches(l) {
                 self.results.push((line, l.to_owned(), terminated));
             }
             if !terminated {
