@@ -72,7 +72,7 @@ impl App {
         let row_height = ui.fonts_mut(|fonts| fonts.row_height(&font));
         let char_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font, '0'));
         let marker_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font, '¶'));
-        let gutter_width = char_width * (total.to_string().len().max(3) as f32 + 2.0);
+        let gutter_width = char_width * (total.to_string().len().max(3) as f32 + 1.0);
         let area_height = ui.available_height();
         let bottom_padding = if tab.tail { 0.0 } else { row_height * crate::editor::BOTTOM_PADDING_ROWS };
         let content_height = total as f32 * row_height + bottom_padding;
@@ -112,6 +112,7 @@ impl App {
         }
         let mut scroll = egui::ScrollArea::both()
             .id_salt(("virtual_scroll", tab.id))
+            .content_margin(0)
             .auto_shrink([false, false])
             .stick_to_bottom(tab.tail && target_offset.is_none())
             .animated(false);
@@ -122,9 +123,10 @@ impl App {
         let width_id = egui::Id::unique(("virtual_width", tab.id));
         let color = if self.light_theme { Color32::from_gray(50) } else { Color32::from_gray(212) };
         let hidden = tab.hidden_chars;
+        let editable = !tab.tail && tab.file_ready();
         let highlights = PreviewHighlights::new(
             &tab.search_highlights, tab.text.revision(), tab.highlight, tab.highlight_color, self.light_theme,
-        );
+        ).with_text_color(tab.load_status_color(self.light_theme));
         let mut first_visible = 0;
         let mut last_visible = 0;
         let mut actions = Vec::new();
@@ -159,7 +161,7 @@ impl App {
                 galley, text_len, terminated, newline_wraps: false,
             }).collect::<Vec<_>>();
             highlights.paint_background(ui, &rows, text_clip);
-            let (scroll_to, input, drag_scroll) = preview_selection::show(ui, &mut tab.text, &mut tab.preview.selection, &rows, text_clip, &font, f32::INFINITY, focus_id, focus, hidden, !tab.tail, &highlights);
+            let (scroll_to, input, drag_scroll) = preview_selection::show(ui, &mut tab.text, &mut tab.preview.selection, &rows, text_clip, &font, f32::INFINITY, focus_id, focus, hidden, editable, &highlights);
             actions = input;
             if drag_scroll && tab.tail {
                 tab.tail = false;
@@ -211,10 +213,12 @@ impl App {
         });
         crate::editor::stop_tail_on_scrollbar(ui, tab, scroll_output.id);
         tab.preview.anchor = first_visible;
-        if let Some(line) = preview_selection::apply_edits(ui, tab, actions, &mut self.message, &font, f32::INFINITY, hidden, self.light_theme) {
+        let mut message = tab.message.take();
+        if let Some(line) = preview_selection::apply_edits(ui, tab, actions, &mut message, &font, f32::INFINITY, hidden, self.light_theme) {
             if line < first_visible || line >= last_visible {
                 tab.scroll_to_goto = Some(line);
             }
         }
+        tab.message = message;
     }
 }

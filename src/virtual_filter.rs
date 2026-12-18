@@ -44,7 +44,7 @@ fn result_label(line: usize, text: &str, terminated: bool, hidden: bool) -> Stri
 
 pub(crate) fn show_wrapped_results(
     ui: &mut egui::Ui, filter: &mut FilterState, tab_id: u64,
-    tail: bool, font: &FontId, hidden: bool,
+    tail: bool, font: &FontId, hidden: bool, max_width: f32,
 ) -> Option<usize> {
     let mut jump = None;
     let results = &filter.results;
@@ -57,6 +57,7 @@ pub(crate) fn show_wrapped_results(
         .map(|cache| cache.anchor.min(results.len().saturating_sub(1)) as f32 * min_height);
     let mut scroll = egui::ScrollArea::vertical()
         .id_salt(("filter_results", tab_id))
+        .max_width(max_width)
         .horizontal_scroll_offset(0.0)
         .auto_shrink([false, false])
         .stick_to_bottom(tail)

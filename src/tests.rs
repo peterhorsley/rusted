@@ -23,6 +23,9 @@ pub(crate) fn test_app() -> App {
         close_after_save: None,
         quit_approved: false,
         message: None,
+        pending_saves: Vec::new(),
+        next_save_sequence: 0,
+        abandoned_folders: Vec::new(),
         focus_editor: true,
         filter_history: Vec::new(),
         replace_history: Vec::new(),
@@ -47,6 +50,7 @@ pub(crate) fn test_app() -> App {
         },
         window_zoom: None,
         last_poll: Instant::now(),
+        ctx: egui::Context::default(),
     };
     app.new_tab(None, "abcdefghij\nabcdefghij\nabcdefghij\nabcdefghij".into(), false, 0);
     app
@@ -57,6 +61,7 @@ fn browser_frame(ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>) -
 }
 
 fn browser_frame_at(ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>, time: Option<f64>) -> egui::FullOutput {
+    app.wait_for_file_io();
     let input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
         events,
@@ -64,6 +69,7 @@ fn browser_frame_at(ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>
         ..Default::default()
     };
     let mut output = ctx.run_ui(input, |ui| app.show_ui(ui));
+    app.wait_for_file_io();
     output.textures_delta.clear();
     output
 }
@@ -161,6 +167,7 @@ fn browser_enter_opens_existing_file_path_without_editing_it() {
         let mut app = test_app();
         if already_open {
             app.open_path(path.clone());
+            app.wait_for_file_io();
         }
         let tab_count = app.tabs.len();
         app.browser = Some(Browser::new(BrowserMode::Open, std::env::temp_dir(), String::new()));
@@ -215,6 +222,218 @@ fn browser_path_tab_missing_path_and_save_as_keep_listing_behavior() {
         assert_eq!(app.tabs.len(), 1);
     }
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn save_browser_requires_the_displayed_path_to_be_an_existing_directory() {
+    let dir = std::env::temp_dir().join(format!(
+        "rusted-save-path-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    let destination = dir.join("destination");
+    let file = dir.join("not-a-directory");
+    let untitled = dir.join("Untitled");
+    std::fs::create_dir_all(&destination).unwrap();
+    std::fs::write(&file, "file").unwrap();
+    std::fs::write(&untitled, "original").unwrap();
+    for path in [dir.join("missing").to_string_lossy().into_owned(), file.to_string_lossy().into_owned(), String::new()] {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.browser = Some(Browser::new(BrowserMode::SaveAs, dir.clone(), "Untitled".into()));
+        browser_frame(&ctx, &mut app, vec![]);
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("browser_path")));
+        browser_frame(&ctx, &mut app, vec![key_event(Key::A, Modifiers::COMMAND)]);
+        if path.is_empty() {
+            browser_frame(&ctx, &mut app, vec![key_event(Key::Backspace, Modifiers::NONE)]);
+        } else {
+            browser_frame(&ctx, &mut app, vec![egui::Event::Paste(path.clone())]);
+        }
+        assert_eq!(app.browser.as_ref().unwrap().dir_input, path);
+        assert_eq!(app.browser.as_ref().unwrap().dir, dir);
+        app.browser.as_mut().unwrap().focus_name = true;
+        browser_frame(&ctx, &mut app, vec![]);
+        browser_frame(&ctx, &mut app, vec![key_event(Key::Enter, Modifiers::NONE)]);
+        assert!(app.browser.is_some(), "Enter must not save with path {path:?}");
+        let output = browser_frame(&ctx, &mut app, vec![]);
+        browser_click(&ctx, &mut app, find_label(&output, "Save"));
+        assert!(app.browser.is_some(), "Save must be disabled with path {path:?}");
+        assert_eq!(std::fs::read_to_string(&untitled).unwrap(), "original");
+        assert!(app.tabs[0].path.is_none());
+
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("browser_path")));
+        browser_frame(&ctx, &mut app, vec![key_event(Key::A, Modifiers::COMMAND)]);
+        browser_frame(&ctx, &mut app, vec![egui::Event::Paste(destination.to_string_lossy().into_owned())]);
+        let output = browser_frame(&ctx, &mut app, vec![]);
+        browser_click(&ctx, &mut app, find_label(&output, "Save"));
+        assert!(app.browser.is_none());
+        let saved = destination.join("Untitled");
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), "abcdefghij\nabcdefghij\nabcdefghij\nabcdefghij");
+        std::fs::remove_file(saved).unwrap();
+    }
+    let later = dir.join("created-after-typing");
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.browser = Some(Browser::new(BrowserMode::SaveAs, dir.clone(), "Untitled".into()));
+    browser_frame(&ctx, &mut app, vec![]);
+    ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("browser_path")));
+    browser_frame(&ctx, &mut app, vec![key_event(Key::A, Modifiers::COMMAND)]);
+    browser_frame(&ctx, &mut app, vec![egui::Event::Paste(later.to_string_lossy().into_owned())]);
+    std::fs::create_dir(&later).unwrap();
+    assert_eq!(app.browser.as_ref().unwrap().dir, dir);
+    app.browser.as_mut().unwrap().path_changed();
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    browser_click(&ctx, &mut app, find_label(&output, "Save"));
+    assert!(app.browser.is_none());
+    assert_eq!(std::fs::read_to_string(later.join("Untitled")).unwrap(), "abcdefghij\nabcdefghij\nabcdefghij\nabcdefghij");
+    assert_eq!(std::fs::read_to_string(&untitled).unwrap(), "original");
+    std::fs::remove_file(later.join("Untitled")).unwrap();
+    std::fs::remove_dir(later).unwrap();
+    std::fs::remove_file(untitled).unwrap();
+    std::fs::remove_file(file).unwrap();
+    std::fs::remove_dir(destination).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn save_browser_new_folder_creates_and_enters_directory() {
+    let dir = std::env::temp_dir().join(format!(
+        "rusted-new-folder-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.browser = Some(Browser::new(BrowserMode::SaveAs, dir.clone(), "saved.txt".into()));
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    let new_folder = find_label(&output, "New folder");
+    assert!(find_label(&output, "Up").x < new_folder.x);
+    assert!(new_folder.x < find_label(&output, "Cancel").x);
+    browser_click(&ctx, &mut app, new_folder);
+    assert!(app.new_folder_prompt_open());
+    assert!(ctx.memory(|memory| memory.has_focus(egui::Id::unique("new_folder_name"))));
+
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+        events: vec![key_event(Key::N, Modifiers::COMMAND)],
+        ..Default::default()
+    };
+    ctx.run_ui(input, |ui| {
+        app.handle_shortcuts(ui.ctx());
+        app.show_ui(ui);
+    }).textures_delta.clear();
+    assert_eq!(app.tabs.len(), 1);
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    browser_click(&ctx, &mut app, find_label(&output, "Up"));
+    assert_eq!(app.browser.as_ref().unwrap().dir, dir);
+    assert!(app.new_folder_prompt_open());
+    browser_frame(&ctx, &mut app, vec![key_event(Key::Escape, Modifiers::NONE)]);
+    assert!(!app.new_folder_prompt_open());
+    assert!(app.browser.is_some());
+
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    browser_click(&ctx, &mut app, find_label(&output, "New folder"));
+    app.unsaved_edits = UnsavedEdits::PromptToSave;
+    app.tabs[0].dirty = true;
+    let output = unsaved_quit_frame(&ctx, &mut app, true);
+    assert!(output.viewport_output[&egui::ViewportId::ROOT].commands.contains(&egui::ViewportCommand::CancelClose));
+    assert!(!app.new_folder_prompt_open());
+    assert!(app.unsaved_prompt.is_none());
+    assert!(app.browser.is_some());
+
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    browser_click(&ctx, &mut app, find_label(&output, "New folder"));
+    browser_frame(&ctx, &mut app, vec![egui::Event::Text("new directory".into())]);
+    browser_frame(&ctx, &mut app, vec![key_event(Key::Enter, Modifiers::NONE)]);
+    let child = dir.join("new directory");
+    assert!(child.is_dir());
+    let browser = app.browser.as_ref().unwrap();
+    assert!(browser.new_folder.is_none());
+    assert_eq!(browser.dir, child);
+    assert_eq!(browser.dir_input, child.to_string_lossy());
+    assert_eq!(browser.name, "saved.txt");
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    browser_click(&ctx, &mut app, find_label(&output, "Save"));
+    assert!(app.browser.is_none());
+    let saved = child.join("saved.txt");
+    assert_eq!(std::fs::read_to_string(&saved).unwrap(), "abcdefghij\nabcdefghij\nabcdefghij\nabcdefghij");
+    std::fs::remove_file(saved).unwrap();
+    std::fs::remove_dir(child).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn save_browser_new_folder_validates_path_and_name_and_reports_errors() {
+    let dir = std::env::temp_dir().join(format!(
+        "rusted-new-folder-errors-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    let existing = dir.join("existing");
+    let file = dir.join("file.txt");
+    std::fs::create_dir_all(&existing).unwrap();
+    std::fs::write(&file, "file").unwrap();
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.browser = Some(Browser::new(BrowserMode::Open, dir.clone(), String::new()));
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    assert!(!output.shapes.iter().any(|shape| matches!(
+        &shape.shape, egui::Shape::Text(text) if text.galley.job.text == "New folder"
+    )));
+    app.browser = Some(Browser::new(BrowserMode::SaveAs, dir.clone(), "saved.txt".into()));
+    for path in [dir.join("missing").to_string_lossy().into_owned(), file.to_string_lossy().into_owned(), String::new()] {
+        app.browser.as_mut().unwrap().dir_input = path;
+        let output = browser_frame(&ctx, &mut app, vec![]);
+        browser_click(&ctx, &mut app, find_label(&output, "New folder"));
+        assert!(!app.new_folder_prompt_open());
+        assert_eq!(app.browser.as_ref().unwrap().dir, dir);
+    }
+    app.browser.as_mut().unwrap().dir_input = dir.to_string_lossy().into_owned();
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    browser_click(&ctx, &mut app, find_label(&output, "New folder"));
+    for name in ["", "../escape", "nested/child", "existing"] {
+        let prompt = app.browser.as_mut().unwrap().new_folder.as_mut().unwrap();
+        prompt.name = name.into();
+        let output = browser_frame(&ctx, &mut app, vec![]);
+        browser_click(&ctx, &mut app, find_label(&output, "Create"));
+        let prompt = app.browser.as_ref().unwrap().new_folder.as_ref().unwrap();
+        let error = prompt.error.as_deref().unwrap();
+        if name == "existing" {
+            assert!(error.starts_with("Cannot create folder"), "{error}");
+        } else {
+            assert_eq!(error, "Enter a single folder name.");
+        }
+        assert_eq!(app.browser.as_ref().unwrap().dir, dir);
+    }
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    let modal = ctx.memory(|memory| memory.area_rect(egui::Id::unique("new_folder_prompt"))).unwrap();
+    let cancel = output.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.job.text == "Cancel" => {
+            let pos = text.pos + text.galley.rect.center().to_vec2();
+            modal.contains(pos).then_some(pos)
+        }
+        _ => None,
+    }).unwrap();
+    browser_click(&ctx, &mut app, cancel);
+    assert!(!app.new_folder_prompt_open());
+    assert!(app.browser.is_some());
+    assert!(!dir.join("nested").exists());
+    let removed = dir.join("removed");
+    std::fs::create_dir(&removed).unwrap();
+    app.browser.as_mut().unwrap().go(removed.clone());
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    browser_click(&ctx, &mut app, find_label(&output, "New folder"));
+    std::fs::remove_dir(&removed).unwrap();
+    app.browser.as_mut().unwrap().new_folder.as_mut().unwrap().name = "child".into();
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    browser_click(&ctx, &mut app, find_label(&output, "Create"));
+    assert!(app.browser.as_ref().unwrap().new_folder.as_ref().unwrap().error.as_deref().unwrap()
+        .starts_with("Cannot create folder"));
+    browser_frame(&ctx, &mut app, vec![key_event(Key::Escape, Modifiers::NONE)]);
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    browser_click(&ctx, &mut app, find_label(&output, "New folder"));
+    assert!(!app.new_folder_prompt_open());
+    std::fs::remove_file(file).unwrap();
+    std::fs::remove_dir(existing).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }
 
 #[test]
@@ -516,6 +735,7 @@ fn browser_typeahead_matches_and_expires() {
         browser.entries.extend(["Alpha", "Alpine", "zebra2"].into_iter().map(|name| BrowserEntry {
             name: name.into(), is_dir: true, size: None, modified: None,
         }));
+        browser.listing = None;
         app.browser = Some(browser);
         browser_frame_at(&ctx, &mut app, vec![], Some(0.0));
         if mode == BrowserMode::SaveAs {
@@ -724,14 +944,17 @@ fn startup_tail_opens_file_and_tracks_appends() {
     let mut app = test_app();
     app.tabs.clear();
     app.open_startup_file(path.clone(), false);
+    app.wait_for_file_io();
     assert!(!app.tabs[0].tail);
     app.tabs.clear();
     app.open_startup_file(path.clone(), true);
+    app.wait_for_file_io();
     assert_eq!(app.tabs[0].text, "first\n");
     assert!(app.tabs[0].tail);
     assert!(app.tabs[0].scroll_to_end);
     std::fs::write(&path, "first\nsecond\n").unwrap();
     app.update_filter(true);
+    app.wait_for_file_io();
     assert_eq!(app.tabs[0].text, "first\nsecond\n");
     std::fs::remove_file(path).unwrap();
 }
@@ -748,9 +971,11 @@ fn tail_accepts_file_with_active_writer() {
     let mut app = test_app();
     app.tabs.clear();
     app.open_startup_file(path.clone(), true);
+    app.wait_for_file_io();
     assert!(app.tabs[0].tail);
     writer.write_all(b"second\n").unwrap();
     app.update_filter(true);
+    app.wait_for_file_io();
     assert_eq!(app.tabs[0].text, "first\nsecond\n");
     drop(writer);
     std::fs::remove_file(path).unwrap();
@@ -765,12 +990,16 @@ fn startup_tail_reports_missing_file_without_enabling_tail() {
     let mut app = test_app();
     app.tabs.clear();
     app.open_startup_file(path, true);
+    app.wait_for_file_io();
     assert!(!app.tabs[0].tail);
-    assert!(app.message.as_deref().is_some_and(|message| message.starts_with("Cannot reload ")));
+    assert!(app.tabs[0].text.contains('\n'));
+    assert!(app.message.is_none());
     app.tabs.clear();
     app.open_startup_file(std::env::temp_dir(), true);
-    assert!(app.tabs.is_empty());
-    assert!(app.message.as_deref().is_some_and(|message| message.starts_with("Cannot open ")));
+    app.wait_for_file_io();
+    assert!(!app.tabs[0].file_ready());
+    assert!(app.tabs[0].text.contains('\n'));
+    assert!(app.message.is_none());
 }
 
 #[cfg(windows)]
@@ -783,26 +1012,30 @@ fn forwarded_launch_tails_existing_file() {
     std::fs::write(&path, "on disk").unwrap();
     let mut app = test_app();
     app.open_path(path.clone());
+    app.wait_for_file_io();
     app.tabs[app.active].text = "unsaved".into();
     app.tabs[app.active].dirty = true;
     let (sender, receiver) = std::sync::mpsc::channel();
     app.launches = Some(receiver);
     let launch = || crate::single_instance::Launch {
-        file: Some(path.clone()), tail: true, error: None, focus_error: None,
+        file: Some(path.clone()), tail: true, error: None, focus_error: None, window: None,
     };
     sender.send(Ok(launch())).unwrap();
     app.handle_launches();
+    app.wait_for_file_io();
     assert_eq!(app.tabs[app.active].text, "on disk");
     assert!(app.tabs[app.active].tail);
     sender.send(Ok(launch())).unwrap();
     app.handle_launches();
+    app.wait_for_file_io();
     assert!(app.tabs[app.active].tail);
     let active = app.active;
     let count = app.tabs.len();
     sender.send(Ok(crate::single_instance::Launch {
-        file: None, tail: false, error: Some("-t requires a file path".into()), focus_error: None,
+        file: None, tail: false, error: Some("-t requires a file path".into()), focus_error: None, window: None,
     })).unwrap();
     app.handle_launches();
+    app.wait_for_file_io();
     assert_eq!(app.tabs.len(), count);
     assert_eq!(app.active, active);
     assert_eq!(app.message.as_deref(), Some("-t requires a file path"));
@@ -843,6 +1076,7 @@ fn dropped_files_open_once_in_tabs_and_preserve_existing_edits() {
     let mut input = egui::RawInput::default();
     input.dropped_files = vec![std::sync::Arc::new(TestDrop(first.clone())), std::sync::Arc::new(TestDrop(second.clone()))];
     eframe::App::raw_input_hook(&mut app, &ctx, &mut input);
+    app.wait_for_file_io();
     assert!(input.dropped_files.is_empty());
     assert_eq!(app.tabs.len(), 3);
     assert_eq!(app.tabs[0].text, "unsaved");
@@ -886,11 +1120,14 @@ fn dropped_invalid_paths_are_reported_without_hiding_successes() {
         std::sync::Arc::new(TestDrop(valid.clone())),
     ];
     eframe::App::raw_input_hook(&mut app, &ctx, &mut input);
+    app.wait_for_file_io();
     assert_eq!(app.tabs[app.active].text, "valid");
     let message = app.message.as_deref().unwrap();
-    assert!(message.contains(&missing.to_string_lossy().to_string()));
-    assert!(message.contains("not a regular file"));
     assert!(message.contains("no local path"));
+    for path in [&missing, &std::env::temp_dir()] {
+        let tab = app.tabs.iter().find(|tab| tab.path.as_ref() == Some(path)).unwrap();
+        assert_eq!(tab.text.split_once('\n').unwrap().1, std::fs::read(path).unwrap_err().to_string());
+    }
     std::fs::remove_file(valid).unwrap();
 }
 
@@ -907,6 +1144,7 @@ fn dropped_file_replaces_empty_untitled_tab() {
     let mut input = egui::RawInput::default();
     input.dropped_files.push(std::sync::Arc::new(TestDrop(path.clone())));
     eframe::App::raw_input_hook(&mut app, &ctx, &mut input);
+    app.wait_for_file_io();
     assert_eq!(app.tabs.len(), 1);
     assert_eq!(app.tabs[0].text, "content");
     std::fs::remove_file(path).unwrap();
@@ -950,6 +1188,93 @@ fn frame(ctx: &egui::Context, app: &mut App, mut events: Vec<egui::Event>, alt: 
     let mut output = ctx.run_ui(input, |ui| app.editor_ui(ui));
     output.textures_delta.clear();
     output
+}
+
+#[test]
+fn failed_load_shows_reason_in_red_for_both_themes_and_wrap_modes() {
+    let path = std::env::temp_dir().join(format!(
+        "rusted-error-color-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    let reason = std::fs::read(&path).unwrap_err().to_string();
+    let first_line = format!("Failed to load {}, check the path is accessible.", path.display());
+    let mut app = test_app();
+    app.open_path(path.clone());
+    app.message = Some("Unrelated status".into());
+    app.wait_for_file_io();
+    assert_eq!(app.tabs[app.active].text, format!("{first_line}\n{reason}"));
+    assert_eq!(app.message.as_deref(), Some("Unrelated status"));
+    app.tabs[app.active].filter_text = "load".into();
+    app.apply_search();
+    app.tabs[app.active].highlight = Some(0);
+
+    let mut theme_colors = Vec::new();
+    for light in [false, true] {
+        app.light_theme = light;
+        let mut color = None;
+        for wrap in [false, true] {
+            app.tabs[app.active].word_wrap = wrap;
+            let ctx = egui::Context::default();
+            let output = frame(&ctx, &mut app, vec![], false);
+            for line in [&first_line, &reason] {
+                let text = output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == *line => Some(text),
+                    _ => None,
+                }).expect("error line is visible");
+                for section in &text.galley.job.sections {
+                    let actual = section.format.color;
+                    assert!(actual.r() > actual.g() && actual.r() > actual.b());
+                    assert_eq!(*color.get_or_insert(actual), actual);
+                }
+            }
+        }
+        theme_colors.push(color.unwrap());
+    }
+    let brightness = |color: Color32| u16::from(color.r()) + u16::from(color.g()) + u16::from(color.b());
+    assert!(brightness(theme_colors[1]) < brightness(theme_colors[0]));
+
+    std::fs::write(&path, "recovered").unwrap();
+    app.open_path(path.clone());
+    app.wait_for_file_io();
+    assert_eq!(app.tabs[app.active].text, "recovered");
+    let ctx = egui::Context::default();
+    let output = frame(&ctx, &mut app, vec![], false);
+    let text = output.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.job.text == "recovered" => Some(text),
+        _ => None,
+    }).unwrap();
+    assert!(text.galley.job.sections.iter().all(|section| {
+        let color = section.format.color;
+        color.r() == color.g() && color.g() == color.b()
+    }));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn line_number_gutter_stays_flush_when_word_wrap_is_toggled() {
+    for scale in [1.0, 1.25, 2.0] {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(scale);
+        let mut app = test_app();
+        app.tabs[0].text = (0..100).map(|line| format!("row-{line:03}\n")).collect::<String>().into();
+        let mut positions = Vec::new();
+        for wrap in [false, true, false] {
+            app.tabs[0].word_wrap = wrap;
+            browser_frame(&ctx, &mut app, vec![]);
+            let output = browser_frame(&ctx, &mut app, vec![]);
+            let x = |label: &str| output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => Some(text.pos.x),
+                _ => None,
+            }).unwrap_or_else(|| panic!("missing {label}, scale={scale}, wrap={wrap}"));
+            positions.push((x("1"), x("row-000")));
+        }
+        let char_width = ctx.fonts_mut(|fonts| fonts.glyph_width(&FontId::monospace(app.font_size), '0'));
+        for &(number_x, text_x) in &positions {
+            assert!((number_x - 2.0 * char_width).abs() <= 0.6, "scale={scale}, number_x={number_x}");
+            assert!((text_x - 4.0 * char_width).abs() <= 0.6, "scale={scale}, text_x={text_x}");
+            assert!((text_x - positions[0].1).abs() <= 0.6, "scale={scale}, positions={positions:?}");
+        }
+    }
 }
 
 #[test]
@@ -1480,7 +1805,7 @@ fn virtual_editing_rejects_hidden_remainder_and_tail_mutations() {
         frame(&ctx, &mut app, vec![key_event(Key::End, Modifiers::COMMAND)], false);
         frame(&ctx, &mut app, vec![key_event(Key::Backspace, Modifiers::NONE)], false);
         assert_eq!(app.tabs[0].text, long);
-        assert!(app.message.as_deref().is_some_and(|message| message.contains("visible")));
+        assert!(app.tabs[0].message.as_deref().is_some_and(|message| message.contains("visible")));
         frame(&ctx, &mut app, vec![key_event(Key::A, Modifiers::COMMAND)], false);
         frame(&ctx, &mut app, vec![egui::Event::Text("replacement".into())], false);
         assert_eq!(app.tabs[0].text, "replacement");
@@ -1577,7 +1902,7 @@ fn virtual_editing_rectangle_multiline_paste_is_atomic() {
     select_virtual_rectangle(&ctx, &mut app, point(0, 1), point(2, 4));
     frame(&ctx, &mut app, vec![egui::Event::Paste("one\ntwo".into())], false);
     assert_eq!(app.tabs[0].text, "abcdef\nabcdef\nabcdef");
-    assert!(app.message.as_deref().is_some_and(|message| message.contains("2 lines")));
+    assert!(app.tabs[0].message.as_deref().is_some_and(|message| message.contains("2 lines")));
     frame(&ctx, &mut app, vec![egui::Event::Paste("1\r\n2\r\n3".into())], false);
     assert_eq!(app.tabs[0].text, "a1ef\na2ef\na3ef");
     frame(&ctx, &mut app, vec![egui::Event::Text("!".into())], false);
@@ -1812,7 +2137,7 @@ fn virtual_editing_rectangle_does_not_modify_hidden_long_line_remainders() {
     select_virtual_rectangle(&ctx, &mut app, start, end);
     frame(&ctx, &mut app, vec![egui::Event::Text("z".into())], false);
     assert_eq!(app.tabs[0].text, original);
-    assert!(app.message.as_deref().is_some_and(|message| message.contains("visible")));
+    assert!(app.tabs[0].message.as_deref().is_some_and(|message| message.contains("visible")));
 }
 
 #[test]
@@ -1928,6 +2253,8 @@ fn profile_virtual_tailing() {
                 app.tabs.clear();
 
                 app.open_startup_file(path.clone(), true);
+
+                app.wait_for_file_io();
                 app.tabs[0].word_wrap = wrap;
                 if search {
                     app.tabs[0].filter_open = true;
@@ -1943,6 +2270,7 @@ fn profile_virtual_tailing() {
                     writer.write_all(b"needle tail\n").unwrap();
                     let start = Instant::now();
                     app.update_filter(true);
+                    app.wait_for_file_io();
                     polls.push(start.elapsed());
                     let redraw_start = Instant::now();
                     frame(&ctx, &mut app, vec![], false);
@@ -2054,10 +2382,12 @@ fn virtual_editing_save_preserves_crlf_and_undo_tracks_saved_state() {
     let mut app = test_app();
     app.tabs.clear();
     app.open_path(path.clone());
+    app.wait_for_file_io();
 
     frame(&ctx, &mut app, vec![], false);
     frame(&ctx, &mut app, vec![egui::Event::Text("x".into())], false);
     app.save();
+    app.wait_for_file_io();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "xfirst\r\nsecond\r\n");
     assert!(!app.tabs[0].dirty);
     frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)], false);
@@ -2207,6 +2537,7 @@ fn virtual_preview_hidden_markers_respect_truncation_and_tail_append() {
         let mut app = test_app();
         app.tabs.clear();
         app.open_startup_file(path.clone(), true);
+        app.wait_for_file_io();
         app.tabs[0].word_wrap = wrap;
         app.tabs[0].hidden_chars = true;
         app.tabs[0].scroll_to_end = false;
@@ -2218,6 +2549,7 @@ fn virtual_preview_hidden_markers_respect_truncation_and_tail_append() {
         assert_eq!(endings(&output), 1, "only the complete line has a visible ending, wrap={wrap}");
         writer.write_all(b" more\n").unwrap();
         app.update_filter(true);
+        app.wait_for_file_io();
         let output = wrapped_frame(&ctx, &mut app, size, vec![]);
         assert_eq!(endings(&output), 2, "tail adds an ending, wrap={wrap}");
         assert!(output.shapes.iter().any(|shape| matches!(
@@ -2352,6 +2684,7 @@ fn virtual_preview_highlights_search_matches_added_by_tail() {
         let mut app = test_app();
         app.tabs.clear();
         app.open_startup_file(path.clone(), true);
+        app.wait_for_file_io();
         app.tabs[0].word_wrap = wrap;
         app.tabs[0].filter_open = true;
         app.tabs[0].filter_text = "hit".into();
@@ -2359,6 +2692,7 @@ fn virtual_preview_highlights_search_matches_added_by_tail() {
         frame(&ctx, &mut app, vec![], false);
         writer.write_all(b"HIT second\n").unwrap();
         app.update_filter(true);
+        app.wait_for_file_io();
         let output = frame(&ctx, &mut app, vec![], false);
         let line = output.shapes.iter().find_map(|shape| match &shape.shape {
             egui::Shape::Text(text) if text.galley.job.text == "HIT second" => Some(text),
@@ -2597,13 +2931,13 @@ fn virtual_word_selection_and_navigation_respect_the_long_line_limit() {
     frame(&ctx, &mut app, vec![key_event(Key::Home, Modifiers::COMMAND)], false);
     frame(&ctx, &mut app, vec![key_event(Key::Delete, Modifiers::COMMAND)], false);
     assert_eq!(app.tabs[0].text.len(), 20_005);
-    assert!(app.message.as_deref().is_some_and(|message| message.contains("visible long-line")));
-    app.message = None;
+    assert!(app.tabs[0].message.as_deref().is_some_and(|message| message.contains("visible long-line")));
+    app.tabs[0].message = None;
     let revision = app.tabs[0].text.revision();
     app.tabs[0].preview.selection.move_to_line(revision, 1);
     frame(&ctx, &mut app, vec![key_event(Key::Backspace, Modifiers::COMMAND)], false);
     assert_eq!(app.tabs[0].text.len(), 20_005);
-    assert!(app.message.as_deref().is_some_and(|message| message.contains("visible long-line")));
+    assert!(app.tabs[0].message.as_deref().is_some_and(|message| message.contains("visible long-line")));
 }
 
 #[test]
@@ -2732,6 +3066,7 @@ fn virtual_preview_selection_survives_tail_append_but_not_other_changes() {
     let mut app = test_app();
     app.tabs.clear();
     app.open_startup_file(path.clone(), true);
+    app.wait_for_file_io();
     frame(&ctx, &mut app, vec![], false);
     frame(&ctx, &mut app, vec![key_event(Key::A, Modifiers::COMMAND)], false);
     writer.write_all(b"appended\n").unwrap();
@@ -3171,6 +3506,7 @@ fn virtual_preview_warns_when_tail_extends_line_past_limit() {
     let mut app = test_app();
     app.tabs.clear();
     app.open_startup_file(path.clone(), true);
+    app.wait_for_file_io();
     let warning = |output: &egui::FullOutput| output.shapes.iter().any(|shape| matches!(
         &shape.shape, egui::Shape::Text(text) if text.galley.job.text.starts_with("Warning: lines over ")
     ));
@@ -3303,6 +3639,7 @@ fn virtual_preview_goto_and_tail_show_updated_document() {
     let mut app = test_app();
     app.tabs.clear();
     app.open_startup_file(path.clone(), true);
+    app.wait_for_file_io();
     goto_frame(&ctx, &mut app, vec![]);
     app.open_goto();
     app.tabs[0].goto_text = "501".into();
@@ -3312,6 +3649,7 @@ fn virtual_preview_goto_and_tail_show_updated_document() {
     assert!(rows.contains(&"row 00500".to_owned()), "{rows:?}");
     writer.write_all(b"row 01000\n").unwrap();
     app.update_filter(true);
+    app.wait_for_file_io();
     goto_frame(&ctx, &mut app, vec![]);
     let rows = virtual_rows(&goto_frame(&ctx, &mut app, vec![]));
     assert!(rows.contains(&"row 01000".to_owned()), "{rows:?}");
@@ -3501,6 +3839,7 @@ fn profile_virtual_preview_hidden_markers() {
         .map(PathBuf::from).unwrap_or_else(|| PathBuf::from("test-large-file.txt"));
     let mut app = test_app();
     app.open_path(path);
+    app.wait_for_file_io();
     assert!(app.message.is_none(), "{:?}", app.message);
 
     app.tabs[app.active].filter_text = "response".into();
@@ -3626,10 +3965,12 @@ fn wrapped_virtual_preview_follows_tail_after_append() {
     let mut app = test_app();
     app.tabs.clear();
     app.open_startup_file(path.clone(), true);
+    app.wait_for_file_io();
     app.tabs[0].word_wrap = true;
     goto_frame(&ctx, &mut app, vec![]);
     writer.write_all(b"row 00200 appended\n").unwrap();
     app.update_filter(true);
+    app.wait_for_file_io();
     goto_frame(&ctx, &mut app, vec![]);
     let output = goto_frame(&ctx, &mut app, vec![]);
     let found = virtual_rows(&output).iter().any(|text| text.starts_with("row 00200 appended"));
@@ -3696,6 +4037,7 @@ fn profile_wrapped_virtual_preview() {
         .map(PathBuf::from).unwrap_or_else(|| PathBuf::from("test-large-file.txt"));
     let mut app = test_app();
     app.open_path(path);
+    app.wait_for_file_io();
     assert!(app.message.is_none(), "{:?}", app.message);
 
     let ctx = egui::Context::default();
@@ -3751,6 +4093,7 @@ fn profile_virtual_preview() {
     let start = Instant::now();
     let mut app = test_app();
     app.open_path(path.clone());
+    app.wait_for_file_io();
     assert!(app.message.is_none(), "{:?}", app.message);
 
     eprintln!("open {}: {:?}", path.display(), start.elapsed());
@@ -3794,6 +4137,55 @@ fn filter_frame(ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>) ->
     let mut output = ctx.run_ui(input, |ui| app.filter_ui(ui));
     output.textures_delta.clear();
     output
+}
+
+#[test]
+fn find_controls_have_equal_width_and_expected_row_spacing() {
+    for (size, scale, light) in [(14.0, 1.0, false), (14.0, 1.25, true), (24.0, 2.0, false)] {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(scale);
+        ctx.set_visuals(theme_visuals(light));
+        ctx.all_styles_mut(|style| {
+            style.text_styles.insert(egui::TextStyle::Body, FontId::proportional(size));
+            style.text_styles.insert(egui::TextStyle::Button, FontId::proportional(size));
+        });
+        let mut app = test_app();
+        app.light_theme = light;
+        app.tabs[0].highlight_color = HighlightColor::DarkPurple;
+        let mut top = 0.0;
+        let mut output = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 600.0))),
+            ..Default::default()
+        }, |ui| {
+            top = ui.cursor().top();
+            app.filter_ui(ui);
+        });
+        output.textures_delta.clear();
+        let control_rect = |label: &str| {
+            let text = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => {
+                    Some(text.galley.rect.translate(text.pos.to_vec2()))
+                }
+                _ => None,
+            }).unwrap_or_else(|| panic!("missing {label}"));
+            output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) if rect.rect.contains_rect(text) => Some(rect.rect),
+                _ => None,
+            }).min_by(|a, b| a.area().total_cmp(&b.area())).unwrap_or_else(|| panic!("missing control for {label}"))
+        };
+        let search = control_rect("Search");
+        let replace = control_rect("Replace all");
+        let options = control_rect("Options");
+        let color = control_rect(if light { "Light Purple" } else { "Dark Purple" });
+        let tolerance = 0.25;
+        for control in [replace, options, color] {
+            assert!((search.width() - control.width()).abs() <= tolerance,
+                "size={size}, scale={scale}, search={search:?}, control={control:?}");
+        }
+        assert!((search.top() - top - 2.0).abs() <= tolerance, "top={top}, search={search:?}");
+        assert!((replace.top() - search.bottom() - 4.0).abs() <= tolerance,
+            "search={search:?}, replace={replace:?}");
+    }
 }
 
 #[test]
@@ -4011,6 +4403,7 @@ fn filter_results_follow_wrap_and_hidden_character_settings() {
         _ => None,
     }).unwrap();
     assert!(resized.galley.rect.height() > old_height);
+    assert!(resized.galley.job.wrap.max_width <= 400.0);
 
     app.tabs[0].word_wrap = false;
     app.tabs[0].hidden_chars = false;
@@ -4245,6 +4638,7 @@ fn preview_wrapped_find_follows_tail_and_rescans_changed_last_result() {
     let mut app = test_app();
     app.tabs.clear();
     app.open_startup_file(path.clone(), true);
+    app.wait_for_file_io();
     app.tabs[0].word_wrap = true;
     app.tabs[0].filter_open = true;
     app.tabs[0].filter_text = "hit".into();
@@ -4257,6 +4651,7 @@ fn preview_wrapped_find_follows_tail_and_rescans_changed_last_result() {
     ));
     writer.write_all(b"hit appended").unwrap();
     app.update_filter(true);
+    app.wait_for_file_io();
     filter_frame(&ctx, &mut app, vec![]);
     filter_frame(&ctx, &mut app, vec![]);
     let output = filter_frame(&ctx, &mut app, vec![]);
@@ -4265,6 +4660,7 @@ fn preview_wrapped_find_follows_tail_and_rescans_changed_last_result() {
     ));
     writer.write_all(b" continued").unwrap();
     app.update_filter(true);
+    app.wait_for_file_io();
     filter_frame(&ctx, &mut app, vec![]);
     filter_frame(&ctx, &mut app, vec![]);
     let output = filter_frame(&ctx, &mut app, vec![]);
@@ -4344,6 +4740,7 @@ fn profile_preview_wrapped_find() {
         .map(PathBuf::from).unwrap_or_else(|| PathBuf::from("test-large-file.txt"));
     let mut app = test_app();
     app.open_path(path);
+    app.wait_for_file_io();
     assert!(app.message.is_none(), "{:?}", app.message);
 
     app.tabs[app.active].filter_open = true;
@@ -4746,18 +5143,24 @@ fn special_chars_follow_edits_and_tailing() {
     app.tabs[0].tail = true;
     std::fs::write(&path, "food\n").unwrap();
     app.update_filter(true);
+    app.wait_for_file_io();
     assert_eq!(app.tabs[0].filter.results.iter().map(|r| r.0).collect::<Vec<_>>(), vec![0, 1]);
     assert_eq!(app.tabs[0].search_highlights.lines, vec![vec![4..4], vec![0..0]]);
+    assert_eq!(app.tabs[0].search_highlights.matching_lines, 2);
     app.tabs[0].filter_text = "^$".into();
     app.apply_search();
     assert_eq!(app.tabs[0].filter.results.iter().map(|r| r.0).collect::<Vec<_>>(), vec![1]);
     std::fs::write(&path, "food\nbar").unwrap();
     app.update_filter(true);
+    app.wait_for_file_io();
     assert!(app.tabs[0].filter.results.is_empty());
+    assert_eq!(app.tabs[0].search_highlights.matching_lines, 0);
     std::fs::write(&path, "food\nbar\n").unwrap();
     app.update_filter(true);
+    app.wait_for_file_io();
     assert_eq!(app.tabs[0].filter.results.iter().map(|r| r.0).collect::<Vec<_>>(), vec![2]);
     assert_eq!(app.tabs[0].search_highlights.lines, vec![vec![], vec![], vec![0..0]]);
+    assert_eq!(app.tabs[0].search_highlights.matching_lines, 1);
     std::fs::remove_file(path).unwrap();
 
     let mut empty = test_app();
@@ -4781,6 +5184,74 @@ fn status_frame(ctx: &egui::Context, app: &mut App) -> egui::FullOutput {
     });
     output.textures_delta.clear();
     output
+}
+
+#[test]
+fn status_shows_matching_line_count_for_current_tab() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.tabs[0].text = "hit hit\nmiss\nHIT".into();
+    let has_count = |output: &egui::FullOutput| output.shapes.iter().any(|shape| matches!(
+        &shape.shape, egui::Shape::Text(text) if text.galley.job.text.starts_with("Matching lines:")
+    ));
+    assert!(!has_count(&status_frame(&ctx, &mut app)));
+    app.tabs[0].filter_text = "hit".into();
+    app.apply_search();
+    find_label(&status_frame(&ctx, &mut app), "Matching lines: 2");
+    app.tabs[0].filter_text = "not yet searched".into();
+    find_label(&status_frame(&ctx, &mut app), "Matching lines: 2");
+    app.apply_search();
+    find_label(&status_frame(&ctx, &mut app), "Matching lines: 0");
+    app.tabs[0].filter_text = "^".into();
+    app.tabs[0].special_chars = true;
+    app.apply_search();
+    find_label(&status_frame(&ctx, &mut app), "Matching lines: 3");
+    app.new_tab(None, "other".into(), false, 0);
+    assert!(!has_count(&status_frame(&ctx, &mut app)));
+    app.select_tab(0);
+    find_label(&status_frame(&ctx, &mut app), "Matching lines: 3");
+    app.tabs[0].filter_text.clear();
+    app.apply_search();
+    assert!(!has_count(&status_frame(&ctx, &mut app)));
+}
+
+#[test]
+fn status_matching_lines_follow_edits_and_undo_with_filter_closed() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.tabs[0].text = "hit\nmiss".into();
+    app.tabs[0].filter_text = "hit".into();
+    app.apply_search();
+    frame(&ctx, &mut app, vec![], false);
+    frame(&ctx, &mut app, vec![egui::Event::Text("x".into())], false);
+    find_label(&status_frame(&ctx, &mut app), "Matching lines: 1");
+    frame(&ctx, &mut app, vec![key_event(Key::A, Modifiers::COMMAND)], false);
+    frame(&ctx, &mut app, vec![egui::Event::Text("miss".into())], false);
+    find_label(&status_frame(&ctx, &mut app), "Matching lines: 0");
+    frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)], false);
+    find_label(&status_frame(&ctx, &mut app), "Matching lines: 1");
+}
+
+#[test]
+fn save_errors_follow_their_tab_and_global_errors_remain_visible() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.tabs[0].path = Some(std::env::temp_dir());
+    app.save();
+    app.wait_for_file_io();
+    let error = app.tabs[0].message.clone().unwrap();
+    app.message = Some("Application error".into());
+    let output = status_frame(&ctx, &mut app);
+    find_label(&output, &error);
+    find_label(&output, "Application error");
+    app.new_tab(None, "second".into(), false, 0);
+    let output = status_frame(&ctx, &mut app);
+    find_label(&output, "Application error");
+    assert!(!output.shapes.iter().any(|shape| matches!(
+        &shape.shape, egui::Shape::Text(text) if text.galley.job.text == error
+    )));
+    app.select_tab(0);
+    find_label(&status_frame(&ctx, &mut app), &error);
 }
 
 #[test]
@@ -4979,6 +5450,7 @@ fn tail_poll_highlights_appended_matches() {
     app.tabs[0].tail = true;
     std::fs::write(&path, "hit\nmiss\nHIT\n").unwrap();
     app.update_filter(true);
+    app.wait_for_file_io();
     assert_eq!(app.tabs[0].search_highlights.lines.iter().map(|r| r.len()).collect::<Vec<_>>(), vec![1, 0, 1, 0]);
     std::fs::remove_file(path).unwrap();
 }
@@ -4997,6 +5469,7 @@ fn tail_keeps_latest_line_visible_after_repeated_appends() {
         let mut app = test_app();
         app.tabs.clear();
         app.open_startup_file(path.clone(), true);
+        app.wait_for_file_io();
         app.tabs[0].word_wrap = wrap;
         let mut time = 0.0;
         let mut draw = |app: &mut App, latest: &str, events: Vec<egui::Event>| {
@@ -5025,6 +5498,7 @@ fn tail_keeps_latest_line_visible_after_repeated_appends() {
             }
             writeln!(writer, "{latest}").unwrap();
             app.update_filter(true);
+            app.wait_for_file_io();
             let mut first_bottom = None;
             for step in 0..30 {
                 let rect = draw(&mut app, &latest, vec![]);
@@ -5181,9 +5655,11 @@ fn scrolling_stops_tail_polls_until_tail_is_reenabled() {
     let mut app = test_app();
     app.tabs.clear();
     app.open_startup_file(path.clone(), true);
+    app.wait_for_file_io();
     frame(&ctx, &mut app, vec![], false);
     writer.write_all(b"first\n").unwrap();
     app.update_filter(true);
+    app.wait_for_file_io();
     assert!(app.tabs[0].scroll_to_end);
     frame(&ctx, &mut app, vec![
         egui::Event::PointerMoved(egui::pos2(200.0, 200.0)),
@@ -5196,8 +5672,10 @@ fn scrolling_stops_tail_polls_until_tail_is_reenabled() {
     assert!(!app.tabs[0].tail && !app.tabs[0].scroll_to_end);
     writer.write_all(b"second\n").unwrap();
     app.update_filter(true);
+    app.wait_for_file_io();
     assert_eq!(app.tabs[0].text, "original\nfirst\n");
     app.toggle_tail();
+    app.wait_for_file_io();
     assert!(app.tabs[0].tail);
     assert_eq!(app.tabs[0].text, "original\nfirst\nsecond\n");
     drop(writer);
@@ -5259,6 +5737,7 @@ fn tail_scrolls_to_bottom_left_when_enabled_and_when_file_grows() {
             };
             let (before_x, _, before_gutter) = run(&mut app);
             app.toggle_tail();
+            app.wait_for_file_io();
             assert!(app.tabs[0].tail);
             run(&mut app);
             let (after_x, area, gutter) = run(&mut app);
@@ -5272,6 +5751,7 @@ fn tail_scrolls_to_bottom_left_when_enabled_and_when_file_grows() {
             let appended = format!("{initial}last {long}\n");
             std::fs::write(&path, &appended).unwrap();
             app.update_filter(true);
+            app.wait_for_file_io();
             assert!(app.tabs[0].scroll_to_end);
             run(&mut app);
             let (tail_x, area, gutter) = run(&mut app);
@@ -5330,6 +5810,61 @@ fn find_label(output: &egui::FullOutput, label: &str) -> egui::Pos2 {
         egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
         _ => None,
     }).collect::<Vec<_>>()))
+}
+
+#[test]
+fn about_dialog_reopens_at_the_top() {
+    for close_with_escape in [true, false] {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
+        let mut app = test_app();
+        app.about_open = true;
+        for _ in 0..3 {
+            browser_frame(&ctx, &mut app, vec![]);
+        }
+        let title_y = |output: &egui::FullOutput| output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == "RustEd" => Some(text.pos.y - shape.clip_rect.top()),
+            _ => None,
+        });
+        let initial = browser_frame(&ctx, &mut app, vec![]);
+        let top = title_y(&initial).expect("About content title should be rendered");
+        let rect = ctx.memory(|memory| memory.area_rect(egui::Id::unique("about_dialog"))).unwrap();
+        browser_frame(&ctx, &mut app, vec![
+            egui::Event::PointerMoved(rect.center()),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point, delta: egui::Vec2::ZERO,
+                phase: egui::TouchPhase::Start, source: egui::MouseWheelSource::Wheel,
+                modifiers: Modifiers::NONE,
+            },
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -180.0),
+                phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Wheel,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        let mut scrolled = browser_frame(&ctx, &mut app, vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point, delta: egui::Vec2::ZERO,
+            phase: egui::TouchPhase::End, source: egui::MouseWheelSource::Wheel,
+            modifiers: Modifiers::NONE,
+        }]);
+        for _ in 0..4 {
+            scrolled = browser_frame(&ctx, &mut app, vec![]);
+        }
+        assert!(title_y(&scrolled).is_none_or(|y| y < top - 50.0), "dialog should scroll while open");
+        if close_with_escape {
+            browser_frame(&ctx, &mut app, vec![key_event(Key::Escape, Modifiers::NONE)]);
+        } else {
+            browser_click(&ctx, &mut app, find_label(&scrolled, "×"));
+        }
+        assert!(!app.about_open);
+        app.about_open = true;
+        for _ in 0..6 {
+            browser_frame(&ctx, &mut app, vec![]);
+        }
+        let reopened = browser_frame(&ctx, &mut app, vec![]);
+        let reopened_top = title_y(&reopened).expect("About content title should be visible again");
+        assert!((reopened_top - top).abs() < 1.0, "dialog should reopen at the top: {top}, {reopened_top}, escape={close_with_escape}");
+    }
 }
 
 #[test]
@@ -5409,6 +5944,40 @@ fn about_dialog_uses_bold_headings_bright_text_and_warning_icon() {
 }
 
 #[test]
+fn about_dialog_links_request_the_correct_urls() {
+    for (label, url) in [
+        ("https://github.com/peterhorsley/rusted", "https://github.com/peterhorsley/rusted"),
+        ("Total Commander", "https://www.ghisler.com/"),
+    ] {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        app.about_open = true;
+        let mut frame = |events| {
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 2000.0))),
+                events,
+                ..Default::default()
+            }, |ui| app.about_ui(ui.ctx()));
+            output.textures_delta.clear();
+            output
+        };
+        let mut output = egui::FullOutput::default();
+        for _ in 0..4 {
+            output = frame(vec![]);
+        }
+        let pos = find_label(&output, label);
+        let button = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        frame(vec![egui::Event::PointerMoved(pos), button(true)]);
+        let output = frame(vec![button(false)]);
+        assert!(output.platform_output.commands.iter().any(|command| matches!(
+            command, egui::OutputCommand::OpenUrl(open) if open.url == url
+        )), "{label}: {:?}", output.platform_output.commands);
+    }
+}
+
+#[test]
 fn about_dialog_blocks_background_and_closes_with_escape_or_button() {
     let ctx = egui::Context::default();
     let mut app = test_app();
@@ -5461,6 +6030,7 @@ fn about_dialog_preserves_browser_on_enter_and_escape() {
 }
 
 fn goto_frame(ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>) -> egui::FullOutput {
+    app.wait_for_file_io();
     let input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
         events,
@@ -5480,6 +6050,7 @@ fn goto_frame(ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>) -> e
             if app.browser.is_some() { app.browser_ui(ui); } else { app.editor_ui(ui); }
         });
     });
+    app.wait_for_file_io();
     output.textures_delta.clear();
     output
 }
@@ -5663,6 +6234,7 @@ fn keyboard_enter_opens_recent_without_editing_file() {
             let mut app = test_app();
             if already_open {
                 app.open_path(path.clone());
+                app.wait_for_file_io();
                 app.tabs[app.active].word_wrap = wrap;
             } else {
                 app.recent.push(path.clone());
@@ -5726,6 +6298,7 @@ fn keyboard_file_menu_save_as_and_reload() {
     let ctx = egui::Context::default();
     let mut app = test_app();
     app.open_path(path.clone());
+    app.wait_for_file_io();
     app.tabs[app.active].text = "modified".into();
     let alt = Modifiers { alt: true, ..Modifiers::NONE };
     goto_frame(&ctx, &mut app, vec![]);
@@ -6168,6 +6741,19 @@ fn active_toolbar_buttons_and_tabs_have_readable_theme_colors() {
 }
 
 #[test]
+fn file_tooltip_byte_count_uses_thousands_separators() {
+    for (bytes, expected) in [
+        (0, "0"),
+        (999, "999"),
+        (1_000, "1,000"),
+        (1_000_005, "1,000,005"),
+        (u64::MAX, "18,446,744,073,709,551,615"),
+    ] {
+        assert_eq!(crate::toolbar::format_byte_count(bytes), expected);
+    }
+}
+
+#[test]
 fn file_tab_tooltip_shows_disk_metadata_and_reports_missing_files() {
     let path = std::env::temp_dir().join(format!(
         "rusted-tooltip-{}-{}.txt", std::process::id(),
@@ -6188,22 +6774,59 @@ fn file_tab_tooltip_shows_disk_metadata_and_reports_missing_files() {
         tab_frame(ctx, app, vec![egui::Event::PointerMoved(pos)]);
         tab_frame(ctx, app, vec![])
     };
+    let wait_for = |ctx: &egui::Context, app: &mut App, text: &str| {
+        let deadline = Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let output = tab_frame(ctx, app, vec![]);
+            if output.shapes.iter().any(|shape| matches!(
+                &shape.shape, egui::Shape::Text(galley) if galley.galley.job.text.contains(text)
+            )) {
+                break output;
+            }
+            assert!(Instant::now() < deadline, "tooltip did not show {text}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
     let ctx = egui::Context::default();
-    let output = hover(&ctx, &mut app);
+    hover(&ctx, &mut app);
+    let output = wait_for(&ctx, &mut app, "Size: 5 bytes");
     find_label(&output, &format!("{} (unsaved)", path.display()));
     find_label(&output, &format!("Last modified: {modified}\nSize: 5 bytes"));
 
-    std::fs::write(&path, "longer disk contents").unwrap();
+    std::fs::write(&path, vec![b'x'; 1_234_567]).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(1050));
-    let output = tab_frame(&ctx, &mut app, vec![]);
+    for _ in 0..3 {
+        let output = tab_frame(&ctx, &mut app, vec![]);
+        find_label(&output, &format!("Last modified: {modified}\nSize: 5 bytes"));
+        assert!(!output.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Text(text) if text.galley.job.text == "Loading file metadata..."
+        )));
+    }
+    tab_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(egui::pos2(780.0, 580.0))]);
+    tab_frame(&ctx, &mut app, vec![]);
+    hover(&ctx, &mut app);
+    let output = wait_for(&ctx, &mut app, "Size: 1,234,567 bytes");
     assert!(output.shapes.iter().any(|shape| matches!(
-        &shape.shape, egui::Shape::Text(text) if text.galley.job.text.contains("\nSize: 20 bytes")
+        &shape.shape, egui::Shape::Text(text) if text.galley.job.text.contains("\nSize: 1,234,567 bytes")
     )));
     std::fs::remove_file(&path).unwrap();
-    let output = hover(&egui::Context::default(), &mut app);
+    tab_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(egui::pos2(780.0, 580.0))]);
+    tab_frame(&ctx, &mut app, vec![]);
+    hover(&ctx, &mut app);
+    let output = wait_for(&ctx, &mut app, "File metadata unavailable:");
     assert!(output.shapes.iter().any(|shape| matches!(
         &shape.shape, egui::Shape::Text(text) if text.galley.job.text.starts_with("File metadata unavailable:")
     )));
+    std::thread::sleep(std::time::Duration::from_millis(1050));
+    for _ in 0..3 {
+        let output = tab_frame(&ctx, &mut app, vec![]);
+        assert!(output.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Text(text) if text.galley.job.text.starts_with("File metadata unavailable:")
+        )));
+        assert!(!output.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Text(text) if text.galley.job.text == "Loading file metadata..."
+        )));
+    }
 }
 
 #[test]
@@ -6229,6 +6852,35 @@ fn tail_indicator_uses_darker_green_in_light_theme() {
     assert_eq!(dark[0], Color32::from_rgb(90, 200, 120));
     assert!(light[0].g() > light[0].r() && light[0].g() > light[0].b());
     assert!(light[0].r() < dark[0].r() && light[0].g() < dark[0].g() && light[0].b() < dark[0].b());
+    app.tabs[0].tail_error = Some("network unavailable".into());
+    assert_eq!(colors(&mut app), vec![Color32::LIGHT_RED]);
+    app.light_theme = false;
+    ctx.set_visuals(theme_visuals(false));
+    assert_eq!(colors(&mut app), vec![Color32::LIGHT_RED]);
+    app.tabs[0].tail_error = None;
+    assert_eq!(colors(&mut app), dark);
+}
+
+#[test]
+fn tail_indicator_tooltip_shows_failure_reason() {
+    let ctx = egui::Context::default();
+    ctx.all_styles_mut(|style| style.interaction.tooltip_delay = 0.0);
+    let mut app = test_app();
+    app.tabs[0].tail = true;
+    app.tabs[0].tail_error = Some("network unavailable".into());
+    let output = tab_frame(&ctx, &mut app, vec![]);
+    let pos = output.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.job.text.trim_start() == "Untitled" =>
+            Some(text.pos + text.galley.rect.center().to_vec2()),
+        _ => None,
+    }).unwrap();
+    tab_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(pos)]);
+    let output = tab_frame(&ctx, &mut app, vec![]);
+    let text = output.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.job.text == "Cannot tail: network unavailable" => Some(text),
+        _ => None,
+    }).expect("tail error is visible in the tooltip");
+    assert!(text.galley.job.sections.iter().all(|section| section.format.color == Color32::LIGHT_RED));
 }
 
 fn wrapped_tab_frame(ctx: &egui::Context, app: &mut App, width: f32, events: Vec<egui::Event>) -> egui::FullOutput {
@@ -6456,6 +7108,7 @@ fn tab_unsaved_indicator_tracks_edits_undo_and_save() {
     tab_frame(&ctx, &mut app, vec![key_event(Key::Y, Modifiers::COMMAND)]);
     assert!(app.tabs[0].dirty);
     app.write_tab(0, path.clone());
+    app.wait_for_file_io();
     assert!(!app.tabs[0].dirty);
     assert_eq!(app.tabs[0].tooltip(), path.to_string_lossy());
     std::fs::remove_file(path).unwrap();
@@ -6855,7 +7508,7 @@ fn unsaved_edits_prompt_blocks_global_shortcuts() {
 fn unsaved_edits_include_edits_received_with_close_reload_or_quit() {
     let path = std::env::temp_dir().join(format!("rusted-unsaved-same-frame-{}.txt", std::process::id()));
     std::fs::write(&path, "original").unwrap();
-    for action in ["close", "reload", "quit"] {
+    for action in ["close", "reload", "tail", "quit"] {
         let ctx = egui::Context::default();
         let mut app = test_app();
         app.unsaved_edits = UnsavedEdits::PromptToSave;
@@ -6872,6 +7525,7 @@ fn unsaved_edits_include_edits_received_with_close_reload_or_quit() {
         match action {
             "close" => input.events.push(key_event(Key::W, Modifiers::COMMAND)),
             "reload" => input.events.push(key_event(Key::F5, Modifiers::NONE)),
+            "tail" => input.events.push(key_event(Key::T, Modifiers::COMMAND)),
             _ => input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().events.push(egui::ViewportEvent::Close),
         }
         ctx.run_ui(input, |ui| {
@@ -6885,6 +7539,7 @@ fn unsaved_edits_include_edits_received_with_close_reload_or_quit() {
         let expected = match action {
             "close" => UnsavedPrompt::Close(id),
             "reload" => UnsavedPrompt::Reload(id),
+            "tail" => UnsavedPrompt::Tail(id),
             _ => UnsavedPrompt::Quit,
         };
         assert_eq!(app.unsaved_prompt, Some(expected), "{action}");
@@ -6899,6 +7554,69 @@ fn unsaved_edits_include_edits_received_with_close_reload_or_quit() {
     browser_frame(&ctx, &mut app, vec![egui::Event::Text("x".into())]);
     assert_eq!(app.tabs[1].text, "xoriginal");
     assert_eq!(app.unsaved_prompt, Some(UnsavedPrompt::CloseOthers(keep)));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn tail_prompt_cancel_preserves_edits_and_discard_starts_tailing() {
+    let path = std::env::temp_dir().join(format!(
+        "rusted-unsaved-tail-{}-{}.txt", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    std::fs::write(&path, "on disk").unwrap();
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.unsaved_edits = UnsavedEdits::PromptToSave;
+    app.tabs[0].path = Some(path.clone());
+    app.tabs[0].text = "edited".into();
+    app.tabs[0].dirty = true;
+    let id = app.tabs[0].id;
+
+    app.toggle_tail();
+    browser_frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.unsaved_prompt, Some(UnsavedPrompt::Tail(id)));
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    find_label(&output, "This file has unsaved changes, discard or cancel?");
+    browser_click(&ctx, &mut app, find_label(&output, "Cancel"));
+    assert_eq!(app.tabs[0].text, "edited");
+    assert!(app.tabs[0].dirty && !app.tabs[0].tail);
+
+    app.toggle_tail();
+    browser_frame(&ctx, &mut app, vec![]);
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    browser_click(&ctx, &mut app, find_label(&output, "Discard changes"));
+    assert_eq!(app.tabs[0].text, "on disk");
+    assert!(app.tabs[0].tail && !app.tabs[0].dirty);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn forwarded_tail_prompts_before_discarding_existing_edits() {
+    let path = std::env::temp_dir().join(format!(
+        "rusted-forward-unsaved-tail-{}-{}.txt", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    std::fs::write(&path, "on disk").unwrap();
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.unsaved_edits = UnsavedEdits::PromptToSave;
+    app.tabs[0].path = Some(path.clone());
+    app.tabs[0].text = "edited".into();
+    app.tabs[0].dirty = true;
+    let id = app.tabs[0].id;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    app.launches = Some(receiver);
+    sender.send(Ok(crate::single_instance::Launch {
+        file: Some(path.clone()), tail: true, error: None, focus_error: None, window: None,
+    })).unwrap();
+    app.handle_launches();
+    browser_frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.unsaved_prompt, Some(UnsavedPrompt::Tail(id)));
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    browser_click(&ctx, &mut app, find_label(&output, "Cancel"));
+    assert_eq!(app.tabs[0].text, "edited");
+    assert!(app.tabs[0].dirty && !app.tabs[0].tail);
     std::fs::remove_file(path).unwrap();
 }
 
@@ -6930,7 +7648,7 @@ fn unsaved_edits_save_existing_tab_and_preserve_it_on_failure() {
     browser_click(&ctx, &mut app, find_label(&output, "Save"));
     assert_eq!(app.tabs[0].id, id);
     assert!(app.tabs[0].dirty);
-    assert!(app.message.as_deref().unwrap().starts_with("Cannot save "));
+    assert!(app.tabs[0].message.as_deref().unwrap().starts_with("Cannot save "));
     std::fs::remove_file(path).unwrap();
 }
 
@@ -7275,7 +7993,7 @@ fn json_toolbar_handles_invalid_json_and_disables_during_tail_or_browser() {
     click_at(&ctx, &mut app, find_label(&output, "Format JSON"));
     assert_eq!(app.tabs[0].text, "{invalid}");
     assert!(!app.tabs[0].dirty);
-    assert!(app.message.as_deref().is_some_and(|message| message.starts_with("Cannot format JSON:")));
+    assert!(app.tabs[0].message.as_deref().is_some_and(|message| message.starts_with("Cannot format JSON:")));
     app.tabs[0].text = r#"{"x":1}"#.into();
     app.tabs[0].tail = true;
     let output = toolbar_frame(&ctx, &mut app, vec![]);
@@ -7386,11 +8104,11 @@ fn virtual_json_format_handles_noop_invalid_and_disabled_states() {
         let output = toolbar_frame(&ctx, &mut app, vec![]);
         click_at(&ctx, &mut app, find_label(&output, "Format JSON"));
         assert_eq!(app.tabs[0].text, "x{}");
-        assert!(app.message.as_deref().is_some_and(|message| message.starts_with("Cannot format JSON:")));
+        assert!(app.tabs[0].message.as_deref().is_some_and(|message| message.starts_with("Cannot format JSON:")));
         click_edit(&ctx, &mut app, "Undo");
         assert_eq!(app.tabs[0].text, "{}");
         app.tabs[0].text = " { } ".into();
-        app.message = None;
+        app.tabs[0].message = None;
         app.tabs[0].tail = true;
         let output = toolbar_frame(&ctx, &mut app, vec![]);
         click_at(&ctx, &mut app, find_label(&output, "Format JSON"));
@@ -7589,8 +8307,10 @@ fn view_shortcuts_respect_browser_and_failed_tail_reload() {
     let input = egui::RawInput { events: vec![key_event(Key::T, Modifiers::COMMAND)], ..Default::default() };
     let mut output = ctx.run_ui(input, |_| app.view_shortcuts(&ctx));
     output.textures_delta.clear();
+    app.wait_for_file_io();
     assert!(!app.tabs[0].tail);
-    assert!(app.message.as_deref().is_some_and(|message| message.starts_with("Cannot reload ")));
+    assert!(app.tabs[0].text.contains('\n'));
+    assert!(app.message.is_none());
 }
 
 #[test]
@@ -7636,6 +8356,7 @@ fn toolbar_controls_current_tab_and_tail_reloads() {
         run(&mut app, vec![egui::Event::PointerMoved(pos), button(true)]);
         run(&mut app, vec![button(false)]);
     }
+    app.wait_for_file_io();
     assert!(app.tabs[0].word_wrap);
     assert!(app.tabs[0].hidden_chars);
     assert!(app.tabs[0].tail);

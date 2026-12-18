@@ -83,9 +83,11 @@ impl App {
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .collapsible(false)
             .resizable(false)
+            .default_width(240.0)
             .show(ctx, |ui| {
+                ui.spacing_mut().slider_width = ui.available_width();
                 if ui.add(egui::Slider::new(&mut dialog.value, 0..=MAX_TRANSPARENCY)
-                    .text("Transparency").suffix("%")).changed()
+                    .show_value(false)).changed()
                 {
                     self.transparency.value = dialog.value;
                     dialog.error = None;
@@ -224,10 +226,20 @@ mod tests {
         frame(&ctx, &mut app, vec![]);
         let output = frame(&ctx, &mut app, vec![]);
         let rail = output.shapes.iter().find_map(|shape| match &shape.shape {
-            egui::Shape::Rect(rect) if (rect.rect.width() - 100.0).abs() < 0.1
-                && (rect.rect.height() - 8.0).abs() < 0.1 => Some(rect.rect),
+            egui::Shape::Rect(rect) if (rect.rect.height() - 8.0).abs() < 0.1
+                && rect.rect.width() > 200.0 => Some(rect.rect),
             _ => None,
         }).expect("slider rail");
+        let dialog_rect = ctx.memory(|memory| memory.area_rect(egui::Id::unique("transparency_dialog"))).unwrap();
+        assert!(rail.left() - dialog_rect.left() < 20.0);
+        assert!(dialog_rect.right() - rail.right() < 20.0);
+        assert_eq!(output.shapes.iter().filter(|shape| matches!(
+            &shape.shape, egui::Shape::Text(text) if text.galley.job.text == "Transparency"
+        )).count(), 1);
+        assert!(!output.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Text(text) if text.galley.job.text == "20%"
+                || text.galley.job.text == "20"
+        )));
         click(&ctx, &mut app, egui::pos2(rail.left() + rail.width() * 0.8, rail.center().y));
         let preview = app.transparency.value;
         assert!(preview > 60);

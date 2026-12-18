@@ -234,6 +234,7 @@ pub(crate) struct PreviewHighlights<'a> {
     current: bool,
     light: bool,
     background: Option<Color32>,
+    text_color: Option<Color32>,
 }
 
 impl<'a> PreviewHighlights<'a> {
@@ -244,7 +245,12 @@ impl<'a> PreviewHighlights<'a> {
         let current = !highlights.active || highlights.is_current(revision);
         let background = (highlights.active && current && color != HighlightColor::DarkGray)
             .then(|| color.themed(light));
-        Self { highlights, selected_line, current, light, background }
+        Self { highlights, selected_line, current, light, background, text_color: None }
+    }
+
+    pub(crate) fn with_text_color(mut self, color: Option<Color32>) -> Self {
+        self.text_color = color;
+        self
     }
 
     fn matches(&self, line: usize) -> &[std::ops::Range<usize>] {
@@ -258,10 +264,15 @@ impl<'a> PreviewHighlights<'a> {
     pub(crate) fn layout(
         &self, ui: &egui::Ui, line: usize, text: &str, truncated: bool, font: &FontId, width: f32,
     ) -> Arc<egui::Galley> {
-        let job = preview_line_layout(
+        let mut job = preview_line_layout(
             text, truncated, self.matches(line), self.current && self.selected_line == Some(line),
             font, width, self.light,
         );
+        if let Some(color) = self.text_color {
+            for section in &mut job.sections {
+                section.format.color = color;
+            }
+        }
         ui.fonts_mut(|fonts| fonts.layout_job(job))
     }
 
@@ -311,6 +322,7 @@ pub(crate) struct SearchHighlights {
     pub(crate) snapshot: String,
     pub(crate) lines: Vec<Vec<std::ops::Range<usize>>>,
     pub(crate) active: bool,
+    pub(crate) matching_lines: usize,
     revision: Option<u64>,
 }
 
@@ -330,9 +342,11 @@ impl SearchHighlights {
             let matcher = LineMatcher::new(pattern, case, special);
             self.snapshot = text.to_owned();
             self.lines = text.split('\n').map(|line| matcher.ranges(line)).collect();
+            self.matching_lines = self.lines.iter().filter(|ranges| !ranges.is_empty()).count();
         } else {
             self.snapshot.clear();
             self.lines.clear();
+            self.matching_lines = 0;
         }
     }
 
@@ -358,6 +372,8 @@ impl SearchHighlights {
             let range = doc.line_range(line).expect("edited line exists");
             lines.push(matcher.ranges(&doc[range]));
         }
+        self.matching_lines -= self.lines[first..=old_last].iter().filter(|ranges| !ranges.is_empty()).count();
+        self.matching_lines += lines.iter().filter(|ranges| !ranges.is_empty()).count();
         self.lines.splice(first..old_last + 1, lines);
         self.set_revision(doc.revision());
     }
@@ -373,9 +389,13 @@ impl SearchHighlights {
         }
         let start = self.snapshot.rfind('\n').map_or(0, |i| i + 1);
         let line = self.snapshot[..start].bytes().filter(|b| *b == b'\n').count();
+        self.matching_lines -= self.lines[line..].iter().filter(|ranges| !ranges.is_empty()).count();
         self.lines.truncate(line);
         let matcher = LineMatcher::new(pattern, case, special);
-        self.lines.extend(text[start..].split('\n').map(|s| matcher.ranges(s)));
+        for ranges in text[start..].split('\n').map(|s| matcher.ranges(s)) {
+            self.matching_lines += usize::from(!ranges.is_empty());
+            self.lines.push(ranges);
+        }
         self.snapshot = text.to_owned();
     }
 }

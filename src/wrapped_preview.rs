@@ -82,15 +82,16 @@ impl App {
         let row_height = ui.fonts_mut(|fonts| fonts.layout_no_wrap(" ".to_owned(), font.clone(), Color32::TRANSPARENT).size().y);
         let char_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font, '0'));
         let marker_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font, '¶'));
-        let gutter_width = char_width * (total.to_string().len().max(3) as f32 + 2.0);
+        let gutter_width = char_width * (total.to_string().len().max(3) as f32 + 1.0);
         let area_height = ui.available_height();
         let bottom_padding = if tab.tail { 0.0 } else { row_height * crate::editor::BOTTOM_PADDING_ROWS };
         let width = (ui.available_width() - gutter_width - ui.spacing().scroll.allocated_width()).max(1.0);
         let color = if self.light_theme { Color32::from_gray(50) } else { Color32::from_gray(212) };
         let hidden = tab.hidden_chars;
+        let editable = !tab.tail && tab.file_ready();
         let highlights = PreviewHighlights::new(
             &tab.search_highlights, tab.text.revision(), tab.highlight, tab.highlight_color, self.light_theme,
-        );
+        ).with_text_color(tab.load_status_color(self.light_theme));
         let key = WrapKey {
             revision: tab.text.revision(), lines: total, width, font: font.clone(),
             pixels_per_point: ui.ctx().pixels_per_point(), hidden,
@@ -215,7 +216,7 @@ impl App {
                 line, pos: egui::pos2(origin.x + gutter_width, origin.y + y), galley, text_len, terminated, newline_wraps,
             }).collect::<Vec<_>>();
             highlights.paint_background(ui, &rows, text_clip);
-            let (scroll_to, input, drag_scroll) = preview_selection::show(ui, &mut tab.text, &mut tab.preview.selection, &rows, text_clip, &font, width, focus_id, focus, hidden, !tab.tail, &highlights);
+            let (scroll_to, input, drag_scroll) = preview_selection::show(ui, &mut tab.text, &mut tab.preview.selection, &rows, text_clip, &font, width, focus_id, focus, hidden, editable, &highlights);
             actions = input;
             if drag_scroll && tab.tail {
                 tab.tail = false;
@@ -267,11 +268,13 @@ impl App {
         tab.preview.anchor = first_visible;
         tab.preview.anchor_row = first_visible_row;
         tab.preview.anchor_fraction = first_visible_fraction;
-        if let Some(line) = preview_selection::apply_edits(ui, tab, actions, &mut self.message, &font, width, hidden, self.light_theme) {
+        let mut message = tab.message.take();
+        if let Some(line) = preview_selection::apply_edits(ui, tab, actions, &mut message, &font, width, hidden, self.light_theme) {
             if line < first_visible || line >= last_visible {
                 tab.scroll_to_goto = Some(line);
             }
         }
+        tab.message = message;
     }
 }
 

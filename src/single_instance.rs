@@ -5,7 +5,7 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::thread;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
@@ -29,6 +29,25 @@ pub(crate) struct Launch {
     pub(crate) tail: bool,
     pub(crate) error: Option<String>,
     pub(crate) focus_error: Option<String>,
+    pub(crate) window: Option<isize>,
+}
+
+impl Launch {
+    pub(crate) fn activate(&mut self) {
+        if let Some(window) = self.window {
+            let window = window as *mut std::ffi::c_void;
+            unsafe {
+                if IsIconic(window) != 0 {
+                    ShowWindow(window, SW_RESTORE);
+                }
+                if SetForegroundWindow(window) != 0 {
+                    self.focus_error = None;
+                } else if self.focus_error.is_none() {
+                    self.focus_error = Some("Windows did not allow the RustEd window to take focus".to_owned());
+                }
+            }
+        }
+    }
 }
 
 pub(crate) enum Instance {
@@ -156,7 +175,14 @@ pub(crate) fn forward(name: &str, args: impl IntoIterator<Item = OsString>) -> i
     Ok(())
 }
 
-fn receive(stream: &mut LocalSocketStream, sender: &SyncSender<Result<Launch, String>>, ctx: &egui::Context, window: Option<isize>) -> io::Result<()> {
+fn wake_ui(wake: &SyncSender<()>) -> io::Result<()> {
+    match wake.try_send(()) {
+        Ok(()) | Err(TrySendError::Full(())) => Ok(()),
+        Err(TrySendError::Disconnected(())) => Err(io::Error::other("UI repaint worker stopped unexpectedly")),
+    }
+}
+
+fn receive(stream: &mut LocalSocketStream, sender: &SyncSender<Result<Launch, String>>, wake: &SyncSender<()>, window: Option<isize>) -> io::Result<()> {
     stream.set_nonblocking(true)?;
     let deadline = Instant::now() + TIMEOUT;
     transfer(stream, &mut std::process::id().to_le_bytes(), true, deadline)?;
@@ -168,50 +194,48 @@ fn receive(stream: &mut LocalSocketStream, sender: &SyncSender<Result<Launch, St
     }
     let mut payload = vec![0; size];
     transfer(stream, &mut payload, false, deadline)?;
-    let (file, tail, error, mut focus_error): (Option<Vec<u16>>, bool, Option<String>, Option<String>) =
+    let (file, tail, error, focus_error): (Option<Vec<u16>>, bool, Option<String>, Option<String>) =
         serde_json::from_slice(&payload)?;
-    if let Some(window) = window {
-        let window = window as *mut std::ffi::c_void;
-        // The secondary grants foreground permission before sending the request.
-        unsafe {
-            if IsIconic(window) != 0 {
-                ShowWindow(window, SW_RESTORE);
-            }
-            if SetForegroundWindow(window) != 0 {
-                focus_error = None;
-            } else if focus_error.is_none() {
-                focus_error = Some("Windows did not allow the RustEd window to take focus".to_owned());
-            }
-        }
-    }
     let launch = Launch {
         file: file.map(|wide| PathBuf::from(OsString::from_wide(&wide))),
         tail,
         error,
         focus_error,
+        window,
     };
     sender.try_send(Ok(launch)).map_err(|error| io::Error::other(format!("Cannot queue launch request: {error}")))?;
-    ctx.request_repaint();
-    transfer(stream, &mut [1], true, deadline)
+    let result = transfer(stream, &mut [1], true, deadline);
+    let repaint = wake_ui(wake);
+    result.and(repaint)
 }
 
 pub(crate) fn listen(listener: LocalSocketListener, ctx: egui::Context, window: Option<isize>) -> Receiver<Result<Launch, String>> {
     let (sender, receiver) = mpsc::sync_channel(64);
+    let (wake, repaint_requests) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        while repaint_requests.recv().is_ok() {
+            ctx.request_repaint();
+        }
+    });
     thread::spawn(move || {
         loop {
             match listener.accept() {
                 Ok(mut stream) => {
-                    if let Err(error) = receive(&mut stream, &sender, &ctx, window) {
+                    if let Err(error) = receive(&mut stream, &sender, &wake, window) {
                         eprintln!("Cannot receive launch request: {error}");
                         if sender.try_send(Err(format!("Cannot receive launch request: {error}"))).is_ok() {
-                            ctx.request_repaint();
+                            if let Err(error) = wake_ui(&wake) {
+                                eprintln!("Cannot notify UI: {error}");
+                            }
                         }
                     }
                 }
                 Err(error) => {
                     eprintln!("Cannot accept launch requests: {error}");
                     if sender.try_send(Err(format!("Cannot accept launch requests: {error}"))).is_ok() {
-                        ctx.request_repaint();
+                        if let Err(error) = wake_ui(&wake) {
+                            eprintln!("Cannot notify UI: {error}");
+                        }
                     }
                     break;
                 }
@@ -239,7 +263,8 @@ mod tests {
             Instance::Secondary { name } => name,
             Instance::Primary { .. } => panic!("second instance was not secondary"),
         };
-        let receiver = listen(listener, egui::Context::default(), None);
+        let ctx = egui::Context::default();
+        let receiver = listen(listener, ctx.clone(), None);
         forward(&name, [OsString::from("-t"), OsString::from("a b.txt")]).unwrap();
         let launch = receiver.recv_timeout(TIMEOUT).unwrap().unwrap();
         assert_eq!(launch.file, Some(std::path::absolute("a b.txt").unwrap()));
@@ -248,6 +273,29 @@ mod tests {
         forward(&name, [OsString::from("-t")]).unwrap();
         assert_eq!(receiver.recv_timeout(TIMEOUT).unwrap().unwrap().error.as_deref(), Some("-t requires a file path"));
         forward(&name, []).unwrap();
+        assert!(receiver.recv_timeout(TIMEOUT).unwrap().unwrap().file.is_none());
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let lock_ctx = ctx.clone();
+        let lock_thread = thread::spawn(move || {
+            lock_ctx.memory_mut(|_| {
+                locked_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+        });
+        locked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let forward_thread = thread::spawn(move || {
+            let first = forward(&name, []);
+            let second = forward(&name, []);
+            done_tx.send(first.and(second)).unwrap();
+        });
+        let result = done_rx.recv_timeout(Duration::from_secs(2));
+        release_tx.send(()).unwrap();
+        lock_thread.join().unwrap();
+        forward_thread.join().unwrap();
+        result.expect("acknowledgement waited for the UI context").unwrap();
+        assert!(receiver.recv_timeout(TIMEOUT).unwrap().unwrap().file.is_none());
         assert!(receiver.recv_timeout(TIMEOUT).unwrap().unwrap().file.is_none());
         drop(lock);
         let unlocked = OpenOptions::new().read(true).write(true).open(directory.join("instance-1.lock")).unwrap();

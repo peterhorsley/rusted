@@ -4,8 +4,8 @@ use crate::menu_keyboard::{self, Menu, MenuKeyboard};
 use crate::search::*;
 use crate::settings::*;
 use eframe::egui::{self, Color32, FontId, Key, RichText, TextEdit};
-use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime};
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 pub(crate) fn history_menu(ui: &mut egui::Ui, history: &[String], tooltip: &str) -> Option<String> {
     let mut selected = None;
@@ -107,13 +107,19 @@ pub(crate) fn filter_result_label(line: usize, text: &str, terminated: bool, hid
 }
 
 // "Live" indicator at the left edge of a tab label: a solid dot with a ring that expands and fades.
-pub(crate) fn paint_spinner(ui: &egui::Ui, label: &egui::Response, light_theme: bool) {
+pub(crate) fn paint_spinner(ui: &egui::Ui, label: &egui::Response, light_theme: bool, failed: bool) {
     let size = egui::TextStyle::Body.resolve(ui.style()).size * 0.8;
     let center = egui::pos2(
         label.rect.left() + ui.spacing().button_padding.x + size / 2.0,
         label.rect.center().y,
     );
-    let color = if light_theme { Color32::from_rgb(0, 120, 55) } else { Color32::from_rgb(90, 200, 120) };
+    let color = if failed {
+        Color32::LIGHT_RED
+    } else if light_theme {
+        Color32::from_rgb(0, 120, 55)
+    } else {
+        Color32::from_rgb(90, 200, 120)
+    };
     let phase = (ui.input(|i| i.time) % 1.4 / 1.4) as f32;
     let painter = ui.painter();
     painter.circle_filled(center, size * 0.22, color);
@@ -127,8 +133,49 @@ pub(crate) fn paint_spinner(ui: &egui::Ui, label: &egui::Response, light_theme: 
 #[derive(Clone)]
 struct TabFileMetadata {
     path: PathBuf,
-    checked: Instant,
-    details: String,
+    details: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl TabFileMetadata {
+    fn start(path: &std::path::Path, ctx: &egui::Context) -> Self {
+        let details = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let result = details.clone();
+        let worker_path = path.to_path_buf();
+        let ctx = ctx.clone();
+        let spawn = std::thread::Builder::new().name("file-metadata".into()).spawn(move || {
+            let metadata = tab_file_metadata(&worker_path);
+            match result.lock() {
+                Ok(mut details) => *details = Some(metadata),
+                Err(error) => eprintln!("Cannot update file metadata: {error}"),
+            }
+            ctx.request_repaint();
+        });
+        if let Err(error) = spawn {
+            *details.lock().expect("new metadata mutex is not poisoned") =
+                Some(format!("File metadata unavailable: {error}"));
+        }
+        Self { path: path.to_path_buf(), details }
+    }
+
+    fn details(&self) -> String {
+        match self.details.lock() {
+            Ok(details) => details.clone().unwrap_or_else(|| "Loading file metadata...".to_owned()),
+            Err(error) => format!("File metadata unavailable: {error}"),
+        }
+    }
+
+}
+
+pub(crate) fn format_byte_count(bytes: u64) -> String {
+    let digits = bytes.to_string();
+    let mut formatted = String::with_capacity(digits.len() + (digits.len() - 1) / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            formatted.push(',');
+        }
+        formatted.push(digit);
+    }
+    formatted
 }
 
 fn tab_file_metadata(path: &std::path::Path) -> String {
@@ -138,7 +185,7 @@ fn tab_file_metadata(path: &std::path::Path) -> String {
                 Ok(time) => chrono::DateTime::<chrono::Local>::from(time).format("%Y-%m-%d %H:%M:%S %:z").to_string(),
                 Err(error) => format!("Unavailable: {error}"),
             };
-            format!("Last modified: {modified}\nSize: {} bytes", metadata.len())
+            format!("Last modified: {modified}\nSize: {} bytes", format_byte_count(metadata.len()))
         }
         Err(error) => format!("File metadata unavailable: {error}"),
     }
@@ -182,6 +229,7 @@ impl App {
     pub(crate) fn filter_ui(&mut self, ui: &mut egui::Ui) {
         let opacity = self.view_opacity();
         let surround = crate::background::begin_view(ui, opacity);
+        let results_width = ui.available_width().min(ui.clip_rect().width()).max(0.0);
         let mut search = false;
         let mut replace = None;
         let history = &self.filter_history;
@@ -193,6 +241,19 @@ impl App {
                 .map(|label| fonts.layout_no_wrap((*label).to_owned(), label_font.clone(), Color32::WHITE).size().x)
                 .fold(0.0_f32, f32::max)
         });
+        let control_text_width = ui.fonts_mut(|fonts| {
+            ["Search", "Replace all", "Options"].into_iter()
+                .chain(HighlightColor::ALL.into_iter().flat_map(|color| [color.label(false), color.label(true)]))
+                .map(|label| fonts.layout_no_wrap(label.to_owned(), label_font.clone(), Color32::WHITE).size().x)
+                .fold(0.0_f32, f32::max)
+        });
+        let spacing = ui.spacing();
+        let control_width = spacing.combo_width.max(
+            (control_text_width + spacing.icon_width + spacing.icon_spacing + 2.0 * spacing.button_padding.x).ceil()
+        );
+        let row_spacing = spacing.item_spacing.y;
+        ui.add_space(2.0);
+        ui.spacing_mut().item_spacing.y = 4.0;
         ui.horizontal(|ui| {
             let (_, label_rect) = ui.allocate_space(egui::vec2(label_width, 0.0));
             let r = ui.add(TextEdit::singleline(&mut tab.filter_text).desired_width(320.0));
@@ -212,10 +273,11 @@ impl App {
                 tab.filter_text = entry;
                 search = true;
             }
-            if ui.button("Search").clicked() {
+            if ui.add(egui::Button::new("Search").min_size(egui::vec2(control_width, 0.0))).clicked() {
                 search = true;
             }
             egui::ComboBox::from_id_salt(("search_options", tab.id))
+                .width(control_width)
                 .selected_text("Options")
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show_ui(ui, |ui| {
@@ -239,6 +301,7 @@ impl App {
                     visuals.weak_bg_fill = selected;
                 }
                 egui::ComboBox::from_id_salt(("highlight_color", tab.id))
+                    .width(control_width)
                     .selected_text(RichText::new(tab.highlight_color.label(light)).color(text_color))
                     .show_ui(ui, |ui| {
                         for color in HighlightColor::ALL {
@@ -266,11 +329,12 @@ impl App {
             if let Some(entry) = history_menu(ui, replace_history, "Replace history") {
                 tab.replace_text = entry;
             }
-            let response = ui.add_enabled(!tab.tail, egui::Button::new("Replace all"));
+            let response = ui.add_enabled(!tab.tail && tab.file_ready(), egui::Button::new("Replace all").min_size(egui::vec2(control_width, 0.0)));
             if response.clicked() {
                 replace = Some(response.clicked_by(egui::PointerButton::Primary));
             }
         });
+        ui.spacing_mut().item_spacing.y = row_spacing;
         if search {
             self.apply_search();
         }
@@ -294,7 +358,7 @@ impl App {
         ui.style_mut().spacing.item_spacing.y = 0.0;
         ui.style_mut().spacing.interact_size.y = 0.0;
         if tab.word_wrap {
-            let jump = crate::virtual_filter::show_wrapped_results(ui, &mut tab.filter, tab.id, tab.tail, &font, tab.hidden_chars);
+            let jump = crate::virtual_filter::show_wrapped_results(ui, &mut tab.filter, tab.id, tab.tail, &font, tab.hidden_chars, results_width);
             ui.style_mut().spacing = spacing;
             if let Some(line) = jump {
                 tab.highlight = Some(line);
@@ -329,6 +393,7 @@ impl App {
         };
         let scroll = egui::ScrollArea::both()
             .id_salt(("filter_results", tab.id))
+            .max_width(results_width)
             .auto_shrink([false, false])
             .stick_to_bottom(tab.tail);
         scroll.show_rows(ui, row_h, results.len(), &mut draw_rows);
@@ -402,6 +467,7 @@ impl App {
                     keyboard.activated();
                     ui.close();
                 }
+                ui.separator();
                 if menu_keyboard::item(ui, &mut keyboard, "Find / Replace", 'F', "F4 / Ctrl+F", true, key) {
                     self.toggle_filter();
                     keyboard.activated();
@@ -415,7 +481,7 @@ impl App {
             });
             keyboard.top_response(&file.response, Menu::File);
             if file.inner.is_some() { shown = Some(Menu::File); }
-            let editable = self.browser.is_none() && !self.tabs[self.active].tail;
+            let editable = self.browser.is_none() && !self.tabs[self.active].tail && self.tabs[self.active].file_ready();
             let mut action = None;
             keyboard.before_menu(ui, Menu::Edit);
             let edit_label = menu_keyboard::label(ui, "Edit", 'E', keyboard.show_underlines());
@@ -574,7 +640,7 @@ impl App {
         let max_height = (ctx.content_rect().height() - 100.0).max(100.0);
         let mut close = false;
         let frame = egui::Frame::window(&ctx.global_style()).inner_margin(0);
-        egui::Modal::new(egui::Id::unique("about_dialog")).frame(frame).show(ctx, |ui| {
+        let modal = egui::Modal::new(egui::Id::unique("about_dialog")).frame(frame).show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 40.0).clamp(100.0, 493.0));
             ui.set_max_height(max_height + 50.0);
             if ui.visuals().dark_mode {
@@ -625,17 +691,17 @@ impl App {
                             ("Alt + drag", "Select a rectangular block of text"),
                             ("Ctrl + mouse wheel", "Zoom editor text"),
                             ("Ctrl+ / Ctrl- / Ctrl+0", "Zoom in / out / reset the whole UI"),
+                            ("Ctrl+Tab / Ctrl+Shift+Tab", "Next / previous file tab"),
                             ("Ctrl+S", "Save current document"),
-                            ("Ctrl+Q", "Quit"),
-                            ("Ctrl+W", "Close current document"),
-                            ("Ctrl+R /F5", "Reload file"),
-                            ("Ctrl+F", "Find / Replace"),
+                             ("Ctrl+F", "Find / Replace"),
                             ("Ctrl+G", "Go to line"),
                             ("Ctrl+K", "Delete current line"),
                             ("Ctrl+D", "Toggle word wrap"),
-                            ("Ctrl+Tab / Ctrl+Shift+Tab", "Next / previous file tab"),
                             ("Ctrl+T", "Toggle tail"),
                             ("Ctrl+E", "Toggle hidden characters"),
+                            ("Ctrl+W", "Close current document"),
+                            ("Ctrl+R / F5", "Reload file"),
+                            ("Ctrl+Q", "Quit"),
                         ] {
                             ui.label(keys);
                             ui.label(description);
@@ -672,10 +738,11 @@ impl App {
                         .show(ui, |ui| {
                             ui.add(egui::Label::new(include_str!("assets/Ubuntu-Font-Licence.txt")).wrap());
                         });
-                });
-            });
+                }).id
+            }).inner
         });
         if close || ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+            egui::scroll_area::State::default().store(ctx, modal.inner);
             self.about_open = false;
             self.focus_editor = self.browser.is_none();
         }
@@ -715,7 +782,7 @@ impl App {
             {
                 tab.hidden_chars = !tab.hidden_chars;
             }
-            if ui.add(toolbar_button(&icons.tail, "Tail", tab.tail, self.light_theme))
+            if ui.add(toolbar_button(&icons.tail, "Tail", tab.tail_requested(), self.light_theme))
                 .on_hover_text("Toggle file tailing (Ctrl+T)")
                 .clicked()
             {
@@ -723,7 +790,7 @@ impl App {
             }
             if is_json {
                 let response = ui.add_enabled(
-                    self.browser.is_none() && !tab.tail,
+                    self.browser.is_none() && !tab.tail && tab.file_ready(),
                     toolbar_button(&icons.format_json, "Format JSON", false, self.light_theme),
                 ).on_hover_text("Format JSON with two-space indentation");
                 if response.clicked() {
@@ -763,31 +830,34 @@ impl App {
                 let selected = self.browser.is_none() && i == self.active;
                 let button = egui::Button::selectable(selected, title);
                 let button = if selected { button.fill(active_button_color(self.light_theme)) } else { button };
+                let id = egui::Id::unique(("tab_file_metadata", t.id));
+                let mut tooltip_shown = false;
                 let r = ui.add(button)
                     .on_hover_ui(|ui| {
+                        tooltip_shown = true;
                         ui.set_max_width(ui.spacing().tooltip_width);
                         ui.label(t.tooltip());
-                        if let Some(path) = &t.path {
-                            let id = egui::Id::unique(("tab_file_metadata", t.id));
+                        if let Some(path) = &t.path && t.file_ready() {
                             let cached = ui.ctx().data(|data| data.get_temp::<TabFileMetadata>(id));
                             let metadata = match cached {
-                                Some(metadata) if metadata.path == *path && metadata.checked.elapsed() < Duration::from_secs(1) => metadata,
+                                Some(metadata) if metadata.path == *path => metadata,
                                 _ => {
-                                    let metadata = TabFileMetadata {
-                                        path: path.clone(),
-                                        checked: Instant::now(),
-                                        details: tab_file_metadata(path),
-                                    };
+                                    let metadata = TabFileMetadata::start(path, ui.ctx());
                                     ui.ctx().data_mut(|data| data.insert_temp(id, metadata.clone()));
                                     metadata
                                 }
                             };
-                            ui.label(metadata.details);
-                            ui.ctx().request_repaint_after(Duration::from_secs(1));
+                            ui.label(metadata.details());
+                        }
+                        if t.tail && let Some(error) = &t.tail_error {
+                            ui.colored_label(Color32::LIGHT_RED, format!("Cannot tail: {error}"));
                         }
                     });
+                if !tooltip_shown {
+                    ui.ctx().data_mut(|data| data.remove::<TabFileMetadata>(id));
+                }
                 if t.tail {
-                    paint_spinner(ui, &r, self.light_theme);
+                    paint_spinner(ui, &r, self.light_theme, t.tail_error.is_some());
                 }
                 egui::Popup::context_menu(&r).id(ui.make_persistent_id(("tab_context", t.id))).show(|ui| {
                     if ui.button("Close").clicked() {
@@ -824,6 +894,7 @@ impl App {
 
     pub(crate) fn browser_ui(&mut self, ui: &mut egui::Ui) {
         let mut b = self.browser.take().unwrap();
+        b.poll_directory(ui.ctx());
         let mut cancel = false;
         let mut open_file: Option<PathBuf> = None;
         let mut nav: Option<PathBuf> = None;
@@ -851,6 +922,17 @@ impl App {
             }
             if ui.button("Up").clicked() {
                 b.up();
+            }
+            if b.mode == BrowserMode::SaveAs
+                && ui.add_enabled(b.dir_valid && !b.dir_input.is_empty() && Path::new(&b.dir_input) == b.dir, egui::Button::new("New folder")).clicked()
+            {
+                b.new_folder = Some(NewFolderPrompt {
+                    parent: PathBuf::from(&b.dir_input),
+                    name: String::new(),
+                    error: None,
+                    needs_focus: true,
+                    creating: None,
+                });
             }
             if ui.button("Cancel").clicked() {
                 cancel = true;
@@ -908,7 +990,10 @@ impl App {
 
         if path_changed && !b.dir_input.is_empty() {
             let new_path = PathBuf::from(&b.dir_input);
-            if new_path.is_dir() {
+            if b.mode == BrowserMode::SaveAs {
+                b.path_changed();
+                ui.ctx().request_repaint_after(Duration::from_millis(250));
+            } else if new_path.is_dir() {
                 b.go(new_path);
             }
         }
@@ -954,7 +1039,7 @@ impl App {
                     b.up();
                 }
                 if b.dir != previous {
-                    b.selected_entry = (!b.entries.is_empty()).then_some(0);
+                    b.selected_entry = (!b.entries.is_empty() || b.listing.is_some()).then_some(0);
                 }
             }
             let down = ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::ArrowDown));
@@ -977,7 +1062,7 @@ impl App {
             b.typeahead_time = None;
         }
         if focus_table {
-            b.selected_entry = (!b.entries.is_empty()).then_some(0);
+            b.selected_entry = (!b.entries.is_empty() || b.listing.is_some()).then_some(0);
             b.scroll_to_entry = true;
             b.focus_path = 0;
             ui.memory_mut(|memory| {
@@ -995,11 +1080,11 @@ impl App {
                     b.focus_name = false;
                 }
                 let enter = ui.is_enabled() && r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                if (ui.button("Save").clicked() || enter)
-                    && !b.name.trim().is_empty()
-                    && !b.dir.as_os_str().is_empty()
-                {
-                    open_file = Some(b.dir.join(b.name.trim()));
+                let directory = Path::new(&b.dir_input);
+                let valid_dir = !b.dir_input.is_empty() && directory == b.dir && b.dir_valid;
+                let save = ui.add_enabled(valid_dir, egui::Button::new("Save")).clicked();
+                if valid_dir && (save || enter) && !b.name.trim().is_empty() {
+                    open_file = Some(directory.join(b.name.trim()));
                 }
             });
         }
@@ -1107,7 +1192,7 @@ impl App {
             if entry.is_dir && entry.name == ".." {
                 b.up();
                 if keyboard_activate {
-                    b.selected_entry = (!b.entries.is_empty()).then_some(0);
+                    b.selected_entry = (!b.entries.is_empty() || b.listing.is_some()).then_some(0);
                 }
             } else if entry.is_dir {
                 nav = Some(if b.dir.as_os_str().is_empty() {
@@ -1132,6 +1217,9 @@ impl App {
                 b.selected_entry = (!b.entries.is_empty()).then_some(0);
             }
         }
+        if b.listing.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
         if cancel {
             self.close_browser();
         } else if let Some(p) = open_file {
@@ -1139,14 +1227,16 @@ impl App {
                 BrowserMode::Open => self.open_path(p),
                 BrowserMode::SaveAs => {
                     let close_after_save = self.close_after_save;
-                    if !self.write_tab(self.active, p) && close_after_save.is_some() {
-                        b.error = self.message.clone();
+                    if !self.start_save(self.active, p, close_after_save.is_some()) {
+                        b.error = self.tabs[self.active].message.clone();
                         self.browser = Some(b);
                         return;
                     }
-                    self.close_browser();
-                    if let Some(id) = close_after_save {
-                        self.close_saved_tab(id);
+                    if close_after_save.is_some() {
+                        b.error = None;
+                        self.browser = Some(b);
+                    } else {
+                        self.close_browser();
                     }
                     return;
                 }
@@ -1154,6 +1244,103 @@ impl App {
             self.close_browser();
         } else {
             self.browser = Some(b);
+        }
+    }
+
+    pub(crate) fn new_folder_ui(&mut self, ctx: &egui::Context) {
+        let Some(browser) = self.browser.as_mut() else { return };
+        let was_open = browser.new_folder.is_some();
+        browser.poll_new_folder();
+        if was_open && browser.new_folder.is_none() {
+            ctx.request_repaint();
+        }
+        let Some(prompt) = browser.new_folder.as_mut() else { return };
+        if prompt.creating.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if prompt.needs_focus {
+            egui::Popup::close_all(ctx);
+            ctx.memory_mut(|memory| {
+                if let Some(id) = memory.focused() {
+                    memory.surrender_focus(id);
+                }
+            });
+        }
+        let mut create = false;
+        let mut cancel = false;
+        let frame = egui::Frame::window(&ctx.global_style()).inner_margin(0);
+        egui::Modal::new(egui::Id::unique("new_folder_prompt")).frame(frame).show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 32.0).clamp(0.0, 360.0));
+            egui::Frame::NONE
+                .fill(ui.visuals().widgets.open.weak_bg_fill)
+                .inner_margin(egui::Margin::symmetric(12, 6))
+                .show(ui, |ui| {
+                    let size = egui::TextStyle::Heading.resolve(ui.style()).size * 1.3;
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), size + 4.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.heading("New folder");
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let button = egui::Button::new(RichText::new("×").size(size))
+                                    .frame(false).min_size(egui::vec2(size + 4.0, size + 4.0));
+                                cancel |= ui.add(button).on_hover_text("Close").clicked();
+                            });
+                        },
+                    );
+                });
+            egui::Frame::NONE.inner_margin(12).show(ui, |ui| {
+                ui.label(format!("Create in: {}", prompt.parent.display()));
+                ui.label("Folder name:");
+                let response = ui.add_enabled(prompt.creating.is_none(), TextEdit::singleline(&mut prompt.name)
+                    .id(egui::Id::unique("new_folder_name"))
+                    .desired_width(ui.available_width()));
+                if prompt.needs_focus {
+                    response.request_focus();
+                }
+                create |= response.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
+                if let Some(error) = &prompt.error {
+                    ui.colored_label(Color32::LIGHT_RED, error);
+                }
+                if prompt.creating.is_some() {
+                    ui.label("Creating folder; this may continue after closing the dialog.");
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    create |= ui.add_enabled(prompt.creating.is_none(), egui::Button::new("Create")).clicked();
+                    cancel |= ui.button("Cancel").clicked();
+                });
+            });
+        });
+        prompt.needs_focus = false;
+        if cancel || ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+            self.cancel_new_folder();
+        } else if create {
+            let name = Path::new(&prompt.name);
+            let mut components = name.components();
+            if prompt.name.trim().is_empty()
+                || !matches!(components.next(), Some(Component::Normal(_)))
+                || components.next().is_some()
+                || name.file_name() != Some(std::ffi::OsStr::new(&prompt.name))
+            {
+                prompt.error = Some("Enter a single folder name.".into());
+                prompt.needs_focus = true;
+                return;
+            }
+            let path = prompt.parent.join(name);
+            let worker_path = path.clone();
+            let worker_ctx = ctx.clone();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            match std::thread::Builder::new().name("create-folder".into()).spawn(move || {
+                let _ = sender.send(std::fs::create_dir(worker_path));
+                worker_ctx.request_repaint();
+            }) {
+                Ok(_) => {
+                    prompt.error = None;
+                    prompt.creating = Some((path, receiver));
+                }
+                Err(error) => prompt.error = Some(format!("Cannot start folder creation: {error}")),
+            }
         }
     }
 }

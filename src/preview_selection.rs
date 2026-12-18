@@ -771,7 +771,7 @@ pub(crate) fn apply_edits(
     ui: &egui::Ui, tab: &mut Tab, actions: Vec<InputAction>, message: &mut Option<String>,
     font: &FontId, width: f32, hidden: bool, light: bool,
 ) -> Option<usize> {
-    if actions.is_empty() || tab.tail {
+    if actions.is_empty() || tab.tail || !tab.file_ready() {
         return None;
     }
     let mut state = std::mem::take(&mut tab.preview.selection);
