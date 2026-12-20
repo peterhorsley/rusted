@@ -119,6 +119,11 @@ impl App {
         if let Some(offset) = target_offset {
             scroll = scroll.vertical_scroll_offset(offset);
         }
+        #[cfg(windows)]
+        if let Some(offset) = tab.preview.restore_offset.take() {
+            tab.preview.restore_anchor = false;
+            scroll = scroll.scroll_offset(offset);
+        }
         let focus = std::mem::take(&mut self.focus_editor);
         let width_id = egui::Id::unique(("virtual_width", tab.id));
         let color = if self.light_theme { Color32::from_gray(50) } else { Color32::from_gray(212) };
@@ -212,6 +217,8 @@ impl App {
             }
         });
         crate::editor::stop_tail_on_scrollbar(ui, tab, scroll_output.id);
+        #[cfg(windows)]
+        { tab.preview.scroll_offset = scroll_output.state.clamped_offset(); }
         tab.preview.anchor = first_visible;
         let mut message = tab.message.take();
         if let Some(line) = preview_selection::apply_edits(ui, tab, actions, &mut message, &font, f32::INFINITY, hidden, self.light_theme) {

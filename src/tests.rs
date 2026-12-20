@@ -17,12 +17,27 @@ pub(crate) fn test_app() -> App {
         browser: None,
         unsaved_edits: UnsavedEdits::default(),
         unsaved_edits_path: None,
+        #[cfg(windows)]
+        auto_update: true,
+        #[cfg(windows)]
+        auto_update_path: None,
+        #[cfg(windows)]
+        update_check: None,
+        #[cfg(windows)]
+        available_update: None,
+        #[cfg(windows)]
+        update_download: None,
+        #[cfg(windows)]
+        report_up_to_date: false,
+        #[cfg(windows)]
+        up_to_date_until: None,
         unsaved_prompt: None,
         pending_unsaved_action: None,
         prompt_needs_focus: false,
         close_after_save: None,
         quit_approved: false,
         message: None,
+        binary_files: Vec::new(),
         pending_saves: Vec::new(),
         next_save_sequence: 0,
         abandoned_folders: Vec::new(),
@@ -38,6 +53,7 @@ pub(crate) fn test_app() -> App {
         about_icon: None,
         warning_icon: None,
         question_icon: None,
+        error_icon: None,
         edit_menu_open: false,
         clipboard_status: Ok(false),
         #[cfg(windows)]
@@ -94,6 +110,69 @@ fn browser_open_from_menu_selects_path() {
     assert!(app.browser.is_some());
     browser_frame(&ctx, &mut app, vec![egui::Event::Text("replacement".into())]);
     assert_eq!(app.browser.as_ref().unwrap().dir_input, "replacement");
+}
+
+#[test]
+fn binary_files_are_rejected_with_a_modal_dialog() {
+    let root = std::env::temp_dir().join(format!(
+        "rusted-binary-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let first = root.join("first.bin");
+    let second = root.join("second.bin");
+    std::fs::write(&first, b"binary\0data").unwrap();
+    std::fs::write(&second, b"\xff\xfe\xfd\xfc").unwrap();
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    let original = app.tabs[0].text.clone();
+    app.open_startup_file(first.clone(), true);
+    app.open_path(second.clone());
+    app.wait_for_file_io();
+    assert_eq!(app.tabs.len(), 1);
+    assert_eq!(app.tabs[0].text, original);
+    assert_eq!(app.binary_files.len(), 2);
+
+    browser_frame(&ctx, &mut app, vec![]);
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    find_label(&output, "Cannot open file");
+    let message = format!("{} is a binary file, not currently supported.", app.binary_files[0].display());
+    find_label(&output, &message);
+    assert!(app.error_icon.as_ref().unwrap().is_ok());
+    assert!(ctx.memory(|memory| memory.area_rect(egui::Id::unique("binary_file_dialog"))).is_some());
+    let original_count = app.tabs.len();
+    ctx.run_ui(egui::RawInput { events: vec![key_event(Key::N, Modifiers::COMMAND)], ..Default::default() }, |ui| {
+        app.handle_shortcuts(ui.ctx());
+        app.show_ui(ui);
+    }).textures_delta.clear();
+    assert_eq!(app.tabs.len(), original_count);
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    browser_click(&ctx, &mut app, find_label(&output, "OK"));
+    assert_eq!(app.binary_files.len(), 1);
+    browser_frame(&ctx, &mut app, vec![key_event(Key::Escape, Modifiers::NONE)]);
+    assert!(app.binary_files.is_empty());
+    assert_eq!(app.tabs[0].text, original);
+    std::fs::remove_file(first).unwrap();
+    std::fs::remove_file(second).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
+fn binary_startup_file_leaves_an_empty_tab() {
+    let path = std::env::temp_dir().join(format!(
+        "rusted-binary-startup-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    std::fs::write(&path, b"\0").unwrap();
+    let mut app = test_app();
+    app.tabs.clear();
+    app.open_startup_file(path.clone(), false);
+    app.wait_for_file_io();
+    assert_eq!(app.tabs.len(), 1);
+    assert!(app.tabs[0].path.is_none());
+    assert!(app.tabs[0].text.is_empty());
+    assert_eq!(app.binary_files, vec![path.clone()]);
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -1188,6 +1267,103 @@ fn frame(ctx: &egui::Context, app: &mut App, mut events: Vec<egui::Event>, alt: 
     let mut output = ctx.run_ui(input, |ui| app.editor_ui(ui));
     output.textures_delta.clear();
     output
+}
+
+#[cfg(windows)]
+#[test]
+fn restart_session_restores_scrolled_editor_and_caret() {
+    for wrap in [false, true] {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
+        let mut original = test_app();
+        original.tabs[0].text = (0..1000)
+            .map(|line| format!("row {line:04} é {}\n", "wide text ".repeat(80)))
+            .collect::<String>().into();
+        original.tabs[0].saved_text = "before editing".into();
+        original.tabs[0].dirty = true;
+        original.tabs[0].word_wrap = wrap;
+        frame(&ctx, &mut original, vec![], false);
+        for _ in 0..8 {
+            frame(&ctx, &mut original, vec![key_event(Key::ArrowRight, Modifiers::NONE)], false);
+        }
+        let tab = &mut original.tabs[0];
+        let caret = tab.preview.selection.caret_position(&mut tab.text).unwrap();
+        frame(&ctx, &mut original, vec![
+            egui::Event::PointerMoved(egui::pos2(300.0, 200.0)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::Vec2::ZERO,
+                phase: egui::TouchPhase::Start,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: Modifiers::NONE,
+            },
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(if wrap { 0.0 } else { -250.0 }, -1800.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: Modifiers::NONE,
+            },
+        ], false);
+        for _ in 0..5 { frame(&ctx, &mut original, vec![], false); }
+        let anchor = original.tabs[0].preview.anchor;
+        let x = original.tabs[0].preview.scroll_offset.x;
+        assert!(anchor > 0, "wrap={wrap}");
+        if !wrap { assert!(x > 0.0); }
+        let mut snapshot = Vec::new();
+        crate::restart_session::write(&original, &mut snapshot).unwrap();
+
+        let restored_ctx = egui::Context::default();
+        restored_ctx.all_styles_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
+        let mut restored = test_app();
+        restored.tabs[0].text = String::new().into();
+        restored.tabs[0].saved_text.clear();
+        crate::restart_session::restore(&mut restored, snapshot.as_slice()).unwrap();
+        for _ in 0..5 { frame(&restored_ctx, &mut restored, vec![], false); }
+        let tab = &mut restored.tabs[0];
+        assert_eq!(tab.preview.selection.caret_position(&mut tab.text), Some(caret), "wrap={wrap}");
+        assert_eq!(tab.preview.anchor, anchor, "wrap={wrap}");
+        if !wrap { assert!((tab.preview.scroll_offset.x - x).abs() < 1.0); }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn restart_session_restores_linear_and_rectangular_selection() {
+    for wrap in [false, true] {
+        for rectangular in [false, true] {
+            let ctx = egui::Context::default();
+            let mut original = test_app();
+            original.tabs[0].word_wrap = wrap;
+            original.tabs[0].text = "row 00000 sample\nsecond".into();
+            let output = frame(&ctx, &mut original, vec![], false);
+            let line = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(row) if row.galley.job.text == "row 00000 sample" => Some(row),
+                _ => None,
+            }).unwrap();
+            let start = line.pos + egui::vec2(line.galley.rows[0].glyphs[0].pos.x, line.galley.rows[0].rect().center().y);
+            let end = line.pos + egui::vec2(line.galley.rows[0].glyphs[3].pos.x, line.galley.rows[0].rect().center().y);
+            let modifiers = Modifiers { alt: rectangular, ..Modifiers::NONE };
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers,
+            };
+            frame(&ctx, &mut original, vec![egui::Event::PointerMoved(start), button(start, true)], rectangular);
+            frame(&ctx, &mut original, vec![egui::Event::PointerMoved(end)], rectangular);
+            frame(&ctx, &mut original, vec![button(end, false)], rectangular);
+            assert!(original.tabs[0].preview.selection.has_selection());
+            let mut snapshot = Vec::new();
+            crate::restart_session::write(&original, &mut snapshot).unwrap();
+            let mut restored = test_app();
+            restored.tabs[0].text = String::new().into();
+            restored.tabs[0].saved_text.clear();
+            crate::restart_session::restore(&mut restored, snapshot.as_slice()).unwrap();
+            restored.tabs[0].preview.selection.request_copy();
+            let output = frame(&egui::Context::default(), &mut restored, vec![], false);
+            assert!(output.platform_output.commands.iter().any(|command| matches!(
+                command, egui::OutputCommand::CopyText(text) if text == "row"
+            )), "wrap={wrap}, rectangular={rectangular}");
+        }
+    }
 }
 
 #[test]
@@ -7164,6 +7340,202 @@ fn unsaved_edits_menu_persists_choice_and_reports_errors() {
     std::fs::write(&path, "invalid").unwrap();
     assert!(load_unsaved_edits(&path).is_err());
     std::fs::remove_file(path).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn auto_update_menu_persists_choice_and_reports_errors() {
+    let dir = std::env::temp_dir().join(format!(
+        "rusted-auto-update-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    let path = dir.join("auto-update.txt");
+    assert!(load_auto_update(&path).unwrap());
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.auto_update_path = Some(path.clone());
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    let output = browser_click(&ctx, &mut app, find_label(&output, "Program"));
+    browser_click(&ctx, &mut app, find_label(&output, "Check for updates"));
+    assert!(!app.auto_update);
+    assert!(!load_auto_update(&path).unwrap());
+    assert!(app.update_check.is_none());
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    let output = browser_click(&ctx, &mut app, find_label(&output, "Program"));
+    browser_click(&ctx, &mut app, find_label(&output, "Check for updates"));
+    assert!(app.auto_update);
+    assert!(load_auto_update(&path).unwrap());
+    // Turning it on starts a check straight away.
+    assert!(app.update_check.is_some());
+    app.auto_update_path = Some(path.join("invalid.txt"));
+    app.set_auto_update(false);
+    assert!(app.auto_update);
+    assert!(app.message.as_deref().unwrap().starts_with("Cannot save update check setting:"));
+    std::fs::write(&path, "invalid").unwrap();
+    assert!(load_auto_update(&path).is_err());
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn auto_update_menu_supports_keyboard_mnemonic() {
+    let dir = std::env::temp_dir().join(format!(
+        "rusted-auto-update-keyboard-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    let path = dir.join("auto-update.txt");
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.auto_update_path = Some(path.clone());
+    let alt = Modifiers { alt: true, ..Modifiers::NONE };
+    goto_frame(&ctx, &mut app, vec![]);
+    menu_key(&ctx, &mut app, Key::P, alt);
+    goto_frame(&ctx, &mut app, vec![]);
+    menu_key(&ctx, &mut app, Key::C, Modifiers::NONE);
+    assert!(!app.auto_update);
+    assert!(!load_auto_update(&path).unwrap());
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn update_prompt_is_right_aligned_and_cancel_dismisses_it() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    app.update_check = Some(receiver);
+    sender.send(Ok(Some(semver::Version::parse("9.0.0").unwrap()))).unwrap();
+    app.finish_update_check(&ctx);
+    assert!(app.update_check.is_none());
+    app.message = Some("An existing long status message ".repeat(20));
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    let label = find_label(&output, "Update available");
+    let install = find_label(&output, "Install");
+    let cancel = find_label(&output, "Cancel");
+    assert!(label.x < install.x && install.x < cancel.x && cancel.x > 700.0);
+    browser_click(&ctx, &mut app, cancel);
+    assert!(app.available_update.is_none());
+
+    app.available_update = Some(semver::Version::parse("9.0.0").unwrap());
+    let status_frame = |app: &mut App, events| {
+        let mut output = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 100.0))),
+            events,
+            ..Default::default()
+        }, |ui| { app.status_ui(ui); });
+        output.textures_delta.clear();
+        output
+    };
+    status_frame(&mut app, vec![]);
+    let output = status_frame(&mut app, vec![]);
+    let cancel = find_label(&output, "Cancel");
+    let click = |pressed| egui::Event::PointerButton {
+        pos: cancel, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+    };
+    status_frame(&mut app, vec![egui::Event::PointerMoved(cancel), click(true)]);
+    status_frame(&mut app, vec![click(false)]);
+    assert!(app.available_update.is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn up_to_date_notice_follows_a_user_requested_check_and_expires() {
+    let ctx = egui::Context::default();
+    let shown = |output: &egui::FullOutput| output.shapes.iter().any(|shape| matches!(
+        &shape.shape, egui::Shape::Text(text) if text.galley.job.text == "Up to date."
+    ));
+    let mut app = test_app();
+    let finish = |app: &mut App, result: Result<Option<semver::Version>, String>, report: bool| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        app.update_check = Some(receiver);
+        app.report_up_to_date = report;
+        sender.send(result).unwrap();
+        app.finish_update_check(&ctx);
+    };
+    finish(&mut app, Ok(None), false);
+    assert!(!shown(&browser_frame(&ctx, &mut app, vec![])));
+    finish(&mut app, Err("offline".into()), true);
+    assert!(!shown(&browser_frame(&ctx, &mut app, vec![])));
+    assert!(!app.report_up_to_date);
+    finish(&mut app, Ok(Some(semver::Version::parse("9.0.0").unwrap())), true);
+    assert!(!shown(&browser_frame(&ctx, &mut app, vec![])));
+    app.available_update = None;
+    finish(&mut app, Ok(None), true);
+    assert!(shown(&browser_frame(&ctx, &mut app, vec![])));
+    assert!(app.up_to_date_until.is_some());
+    app.up_to_date_until = Some(std::time::Instant::now());
+    assert!(!shown(&browser_frame(&ctx, &mut app, vec![])));
+    assert!(app.up_to_date_until.is_none());
+}
+
+#[cfg(windows)]
+#[test]
+fn update_install_starts_download_and_can_be_cancelled() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.available_update = Some(semver::Version::parse(env!("RUSTED_VERSION")).unwrap());
+    browser_frame(&ctx, &mut app, vec![]);
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    let output = browser_click(&ctx, &mut app, find_label(&output, "Install"));
+    assert!(app.update_download.is_some());
+    find_label(&output, "Downloading update...");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    app.update_download = Some(receiver);
+    let output = browser_click(&ctx, &mut app, find_label(&output, "Install"));
+    assert!(sender.send(Err("test download".into())).is_ok());
+    match app.update_download.as_ref() {
+        Some(receiver) => {
+            assert!(matches!(receiver.try_recv().unwrap(), Err(error) if error == "test download"));
+        }
+        None => panic!("the active download was replaced"),
+    }
+    let output = browser_click(&ctx, &mut app, find_label(&output, "Cancel"));
+    assert!(app.available_update.is_none());
+    assert!(app.update_download.is_none());
+    assert!(!output.shapes.iter().any(|shape| matches!(
+        &shape.shape, egui::Shape::Text(text) if text.galley.job.text == "Update available"
+    )));
+}
+
+#[cfg(windows)]
+#[test]
+fn update_check_failures_are_silent_and_disabled_checks_are_ignored() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    app.update_check = Some(receiver);
+    app.message = Some("Existing error".into());
+    sender.send(Err("offline".into())).unwrap();
+    app.finish_update_check(&ctx);
+    assert!(app.update_check.is_none());
+    assert!(app.available_update.is_none());
+    assert_eq!(app.message.as_deref(), Some("Existing error"));
+    let (sender, receiver) = std::sync::mpsc::channel();
+    app.update_check = Some(receiver);
+    drop(sender);
+    app.finish_update_check(&ctx);
+    assert!(app.update_check.is_none());
+    assert_eq!(app.message.as_deref(), Some("Existing error"));
+
+    let dir = std::env::temp_dir().join(format!(
+        "rusted-disable-update-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    let path = dir.join("auto-update.txt");
+    app.auto_update_path = Some(path.clone());
+    let (sender, receiver) = std::sync::mpsc::channel();
+    app.update_check = Some(receiver);
+    app.available_update = Some(semver::Version::parse("9.0.0").unwrap());
+    app.set_auto_update(false);
+    assert!(app.update_check.is_none());
+    assert!(app.available_update.is_none());
+    assert!(sender.send(Ok(Some(semver::Version::parse("10.0.0").unwrap()))).is_err());
+    app.finish_update_check(&ctx);
+    assert!(app.available_update.is_none());
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }
 
 #[test]

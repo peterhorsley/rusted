@@ -15,6 +15,44 @@ pub(crate) struct VirtualPreviewState {
     pub(crate) was_wrapped: bool,
     wrap: Option<WrapIndex>,
     pub(crate) selection: PreviewSelection,
+    #[cfg(windows)]
+    pub(crate) scroll_offset: egui::Vec2,
+    #[cfg(windows)]
+    pub(crate) restore_offset: Option<egui::Vec2>,
+    #[cfg(windows)]
+    pub(crate) restore_anchor: bool,
+}
+
+#[cfg(windows)]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct ViewSnapshot {
+    pub(crate) anchor: usize,
+    pub(crate) anchor_row: usize,
+    pub(crate) anchor_fraction: f32,
+    pub(crate) scroll_x: f32,
+    pub(crate) scroll_y: f32,
+}
+
+#[cfg(windows)]
+impl VirtualPreviewState {
+    pub(crate) fn snapshot(&self) -> ViewSnapshot {
+        ViewSnapshot {
+            anchor: self.anchor,
+            anchor_row: self.anchor_row,
+            anchor_fraction: self.anchor_fraction,
+            scroll_x: self.scroll_offset.x,
+            scroll_y: self.scroll_offset.y,
+        }
+    }
+
+    pub(crate) fn restore_snapshot(&mut self, snapshot: ViewSnapshot) {
+        self.anchor = snapshot.anchor;
+        self.anchor_row = snapshot.anchor_row;
+        self.anchor_fraction = snapshot.anchor_fraction;
+        self.scroll_offset = egui::vec2(snapshot.scroll_x, snapshot.scroll_y);
+        self.restore_offset = Some(self.scroll_offset);
+        self.restore_anchor = true;
+    }
 }
 
 #[derive(PartialEq)]
@@ -101,6 +139,10 @@ impl App {
                 && index.key.width == key.width && index.key.font == key.font
                 && index.key.pixels_per_point == key.pixels_per_point
         });
+        #[cfg(windows)]
+        let preserve_row = preserve_row || std::mem::take(&mut tab.preview.restore_anchor);
+        #[cfg(windows)]
+        { tab.preview.restore_offset = None; }
         let changed = !tab.preview.was_wrapped || tab.preview.wrap.as_ref().is_none_or(|index| index.key != key);
         if changed {
             tab.preview.wrap = Some(WrapIndex::new(key));
@@ -265,6 +307,8 @@ impl App {
         });
         ui.style_mut().spacing.scroll.kinetic.rubber_band = rubber_band;
         crate::editor::stop_tail_on_scrollbar(ui, tab, scroll_output.id);
+        #[cfg(windows)]
+        { tab.preview.scroll_offset = scroll_output.state.clamped_offset(); }
         tab.preview.anchor = first_visible;
         tab.preview.anchor_row = first_visible_row;
         tab.preview.anchor_fraction = first_visible_fraction;

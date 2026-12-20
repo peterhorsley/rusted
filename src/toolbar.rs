@@ -146,7 +146,7 @@ impl TabFileMetadata {
             let metadata = tab_file_metadata(&worker_path);
             match result.lock() {
                 Ok(mut details) => *details = Some(metadata),
-                Err(error) => eprintln!("Cannot update file metadata: {error}"),
+                Err(error) => app_log!("Cannot update file metadata: {error}"),
             }
             ctx.request_repaint();
         });
@@ -607,6 +607,17 @@ impl App {
                         }
                     }
                 });
+                #[cfg(windows)]
+                {
+                    let mut enabled = self.auto_update;
+                    let label = menu_keyboard::label(ui, "Check for updates", 'C', true);
+                    let response = ui.checkbox(&mut enabled, label);
+                    if menu_keyboard::clicked(ui, &response) || key == Some(Key::C) {
+                        self.set_auto_update(!self.auto_update);
+                        keyboard.activated();
+                        ui.close();
+                    }
+                }
                 if menu_keyboard::item(ui, &mut keyboard, "About", 'A', "", true, key) {
                     self.about_open = true;
                     keyboard.activated();

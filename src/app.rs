@@ -17,6 +17,8 @@ pub(crate) const MAX_FILTER_HISTORY: usize = 10;
 pub(crate) const TAIL_POLL: Duration = Duration::from_millis(400);
 const LOAD_TIMEOUT: Duration = Duration::from_secs(15);
 const SAVE_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(windows)]
+const UP_TO_DATE_NOTICE: Duration = Duration::from_secs(5);
 
 pub(crate) struct PendingSave {
     tab_id: u64,
@@ -51,6 +53,7 @@ enum FileState {
 enum FileLoadEvent {
     ReadFinished(Instant),
     Finished(std::io::Result<LoadedFile>),
+    Binary,
 }
 
 enum TailUpdate {
@@ -130,6 +133,7 @@ impl Tab {
 
     fn fail_load(&mut self, error: impl std::fmt::Display) {
         let path = self.path.as_ref().expect("loading tab has a path");
+        app_log!("Failed to load {}: {error}", path.display());
         self.text = format!("Failed to load {}, check the path is accessible.\n{error}", path.display()).into();
         self.saved_text = self.text.clone();
         self.file_state = FileState::Failed;
@@ -599,12 +603,28 @@ pub(crate) struct App {
     pub(crate) browser: Option<Browser>,
     pub(crate) unsaved_edits: UnsavedEdits,
     pub(crate) unsaved_edits_path: Option<PathBuf>,
+    #[cfg(windows)]
+    pub(crate) auto_update: bool,
+    #[cfg(windows)]
+    pub(crate) auto_update_path: Option<PathBuf>,
+    #[cfg(windows)]
+    pub(crate) update_check: Option<Receiver<crate::update::CheckResult>>,
+    #[cfg(windows)]
+    pub(crate) available_update: Option<semver::Version>,
+    #[cfg(windows)]
+    pub(crate) update_download: Option<Receiver<Result<crate::update_download::StagedUpdate, String>>>,
+    // Set when the user turns update checks on, so that a result of "no update" is acknowledged.
+    #[cfg(windows)]
+    pub(crate) report_up_to_date: bool,
+    #[cfg(windows)]
+    pub(crate) up_to_date_until: Option<Instant>,
     pub(crate) unsaved_prompt: Option<UnsavedPrompt>,
     pub(crate) pending_unsaved_action: Option<UnsavedPrompt>,
     pub(crate) prompt_needs_focus: bool,
     pub(crate) close_after_save: Option<u64>,
     pub(crate) quit_approved: bool,
     pub(crate) message: Option<String>,
+    pub(crate) binary_files: Vec<PathBuf>,
     pub(crate) pending_saves: Vec<PendingSave>,
     pub(crate) next_save_sequence: u64,
     pub(crate) abandoned_folders: Vec<(PathBuf, Receiver<std::io::Result<()>>)>,
@@ -620,6 +640,7 @@ pub(crate) struct App {
     pub(crate) about_icon: Option<Result<egui::TextureHandle, String>>,
     pub(crate) warning_icon: Option<Result<egui::TextureHandle, String>>,
     pub(crate) question_icon: Option<Result<egui::TextureHandle, String>>,
+    pub(crate) error_icon: Option<Result<egui::TextureHandle, String>>,
     pub(crate) edit_menu_open: bool,
     pub(crate) clipboard_status: Result<bool, String>,
     #[cfg(windows)]
@@ -634,6 +655,20 @@ pub(crate) struct App {
 
 fn load_file(path: &Path) -> std::io::Result<LoadedFile> {
     std::fs::read(path).map(decode_file)
+}
+
+fn is_binary(bytes: &[u8]) -> bool {
+    if bytes.contains(&0) {
+        return true;
+    }
+    let mut suspicious = bytes.iter().filter(|&&b| b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r' | 0x0c)).count();
+    let mut remaining = bytes;
+    while let Err(error) = std::str::from_utf8(remaining) {
+        let invalid = error.error_len().unwrap_or(remaining.len() - error.valid_up_to());
+        suspicious += invalid;
+        remaining = &remaining[error.valid_up_to() + invalid..];
+    }
+    suspicious > bytes.len() / 5
 }
 
 fn decode_file(bytes: Vec<u8>) -> LoadedFile {
@@ -753,6 +788,7 @@ impl eframe::App for App {
         let dropped_files = std::mem::take(&mut raw_input.dropped_files);
         if !dropped_files.is_empty() && !self.about_open && !self.new_folder_prompt_open()
             && !self.quit_approved && self.unsaved_prompt.is_none()
+            && self.binary_files.is_empty()
             && self.pending_unsaved_action.is_none() && self.close_after_save.is_none()
         {
             self.open_dropped_files(dropped_files);
@@ -783,7 +819,10 @@ impl eframe::App for App {
         self.finish_file_saves();
         self.finish_abandoned_folders();
         #[cfg(windows)]
+        self.finish_update_check(ctx);
+        #[cfg(windows)]
         if !self.about_open && !self.new_folder_prompt_open() && !self.quit_approved && self.unsaved_prompt.is_none()
+            && self.binary_files.is_empty()
             && self.pending_unsaved_action.is_none() && self.close_after_save.is_none()
         {
             self.handle_launches();
@@ -794,7 +833,7 @@ impl eframe::App for App {
         if ctx.input(|i| update_window_state(&mut self.window, i.viewport(), ui_zoom, &mut self.window_zoom)) {
             ctx.request_repaint();
         }
-        if !self.about_open && !self.new_folder_prompt_open() && zoom != 1.0 {
+        if !self.about_open && !self.new_folder_prompt_open() && self.binary_files.is_empty() && zoom != 1.0 {
             self.font_size = (self.font_size * zoom).clamp(6.0, 96.0);
         }
         if let Err(error) = self.zoom.update(ctx) {
@@ -824,12 +863,16 @@ impl eframe::App for App {
 
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.show_ui(root);
+        // After the editor has applied this frame's input, so the saved session includes it.
+        #[cfg(windows)]
+        self.finish_update_download(root.ctx());
     }
 }
 
 impl App {
     pub(crate) fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         if self.about_open || self.new_folder_prompt_open() || self.quit_approved || self.unsaved_prompt.is_some()
+            || !self.binary_files.is_empty()
             || self.pending_unsaved_action.is_some() || self.close_after_save.is_some()
         {
             return;
@@ -879,7 +922,7 @@ impl App {
     }
 
     pub(crate) fn show_ui(&mut self, root: &mut egui::Ui) {
-        if self.about_open || self.new_folder_prompt_open() || self.quit_approved || self.unsaved_prompt.is_some() {
+        if self.about_open || self.new_folder_prompt_open() || self.quit_approved || self.unsaved_prompt.is_some() || !self.binary_files.is_empty() {
             if self.unsaved_prompt.is_some() {
                 self.prepare_unsaved_prompt(root.ctx());
             }
@@ -975,6 +1018,11 @@ impl App {
         }
         self.unsaved_prompt_ui(root.ctx());
         self.new_folder_ui(root.ctx());
+        if !self.about_open && !self.new_folder_prompt_open() && self.unsaved_prompt.is_none()
+            && self.pending_unsaved_action.is_none() && self.close_after_save.is_none() && !self.quit_approved
+        {
+            self.binary_file_ui(root.ctx());
+        }
     }
 }
 
@@ -991,21 +1039,72 @@ impl App {
 
     pub(crate) fn status_ui(&mut self, ui: &mut egui::Ui) -> (usize, Option<(usize, usize)>, Option<usize>) {
         let virtual_status = self.virtual_status();
-        ui.horizontal(|ui| {
-            let (total, caret, matches) = virtual_status;
-            let (line, column) = caret.map_or(("-".to_owned(), "-".to_owned()), |(line, column)| {
-                (line.to_string(), column.to_string())
+        #[cfg(windows)]
+        let reserve_update_space = self.available_update.is_some() || self.up_to_date_until.is_some();
+        #[cfg(not(windows))]
+        let reserve_update_space = false;
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            #[cfg(windows)]
+            if let Some(version) = &self.available_update {
+                let cancel = ui.button("Cancel").clicked();
+                let install = ui.add_enabled(self.update_download.is_none(), egui::Button::new("Install"))
+                    .on_disabled_hover_text("Update download in progress")
+                    .clicked();
+                ui.label(if self.update_download.is_some() { "Downloading update..." } else { "Update available" })
+                    .on_hover_text(format!("Version {version}"));
+                if cancel {
+                    self.available_update = None;
+                    self.update_download = None;
+                } else if install {
+                    self.start_update_install();
+                }
+            }
+            #[cfg(windows)]
+            if let Some(until) = self.up_to_date_until {
+                let remaining = until.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    self.up_to_date_until = None;
+                } else {
+                    ui.label("Up to date.");
+                    ui.ctx().request_repaint_after(remaining);
+                }
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let (total, caret, matches) = virtual_status;
+                let (line, column) = caret.map_or(("-".to_owned(), "-".to_owned()), |(line, column)| {
+                    (line.to_string(), column.to_string())
+                });
+                let status = format!("Lines: {total}    Ln: {line}    Col: {column}");
+                if reserve_update_space {
+                    ui.add(egui::Label::new(&status).truncate()).on_hover_text(&status);
+                } else {
+                    ui.label(status);
+                }
+                if let Some(matches) = matches {
+                    let status = format!("Matching lines: {matches}");
+                    if reserve_update_space {
+                        ui.add(egui::Label::new(&status).truncate()).on_hover_text(&status);
+                    } else {
+                        ui.label(status);
+                    }
+                }
+                if let Some(m) = &self.message {
+                    if reserve_update_space {
+                        ui.add(egui::Label::new(egui::RichText::new(m).color(Color32::LIGHT_RED)).truncate())
+                            .on_hover_text(m);
+                    } else {
+                        ui.colored_label(Color32::LIGHT_RED, m);
+                    }
+                }
+                if let Some(m) = &self.tabs[self.active].message {
+                    if reserve_update_space {
+                        ui.add(egui::Label::new(egui::RichText::new(m).color(Color32::LIGHT_RED)).truncate())
+                            .on_hover_text(m);
+                    } else {
+                        ui.colored_label(Color32::LIGHT_RED, m);
+                    }
+                }
             });
-            ui.label(format!("Lines: {total}    Ln: {line}    Col: {column}"));
-            if let Some(matches) = matches {
-                ui.label(format!("Matching lines: {matches}"));
-            }
-            if let Some(m) = &self.message {
-                ui.colored_label(Color32::LIGHT_RED, m);
-            }
-            if let Some(m) = &self.tabs[self.active].message {
-                ui.colored_label(Color32::LIGHT_RED, m);
-            }
         });
         virtual_status
     }
@@ -1156,6 +1255,26 @@ impl App {
             (Some(a), Some(b)) => Some(format!("{a}; {b}")),
             (a, b) => a.or(b),
         };
+        #[cfg(windows)]
+        let mut message = message;
+        #[cfg(windows)]
+        let auto_update_path = recent_file().map(|path| path.with_file_name("auto-update.txt"));
+        #[cfg(windows)]
+        let auto_update = match auto_update_path.as_deref()
+            .ok_or_else(|| std::io::Error::other("Cannot determine the application settings directory"))
+            .and_then(load_auto_update)
+        {
+            Ok(enabled) => enabled,
+            Err(error) => {
+                let error = format!("Cannot restore update check setting: {error}");
+                app_log!("{error}");
+                message = Some(match message {
+                    Some(previous) => format!("{previous}; {error}"),
+                    None => error,
+                });
+                false
+            }
+        };
         let mut app = App {
             tabs: Vec::new(),
             active: 0,
@@ -1166,12 +1285,27 @@ impl App {
             browser: None,
             unsaved_edits,
             unsaved_edits_path,
+            #[cfg(windows)]
+            auto_update,
+            #[cfg(windows)]
+            auto_update_path,
+            #[cfg(windows)]
+            update_check: None,
+            #[cfg(windows)]
+            available_update: None,
+            #[cfg(windows)]
+            update_download: None,
+            #[cfg(windows)]
+            report_up_to_date: false,
+            #[cfg(windows)]
+            up_to_date_until: None,
             unsaved_prompt: None,
             pending_unsaved_action: None,
             prompt_needs_focus: false,
             close_after_save: None,
             quit_approved: false,
             message,
+            binary_files: Vec::new(),
             pending_saves: Vec::new(),
             next_save_sequence: 0,
             abandoned_folders: Vec::new(),
@@ -1187,6 +1321,7 @@ impl App {
             about_icon: None,
             warning_icon: None,
             question_icon: None,
+            error_icon: None,
             edit_menu_open: false,
             clipboard_status: Ok(false),
             #[cfg(windows)]
@@ -1223,6 +1358,8 @@ impl App {
                 None => error,
             });
         }
+        #[cfg(windows)]
+        app.start_update_check();
         app
     }
 
@@ -1336,8 +1473,11 @@ impl App {
             if sender.send(FileLoadEvent::ReadFinished(Instant::now())).is_err() {
                 return;
             }
-            let result = result.map(decode_file);
-            let _ = sender.send(FileLoadEvent::Finished(result));
+            let event = match result {
+                Ok(bytes) if is_binary(&bytes) => FileLoadEvent::Binary,
+                result => FileLoadEvent::Finished(result.map(decode_file)),
+            };
+            let _ = sender.send(event);
             ctx.request_repaint();
         });
         match spawn {
@@ -1356,7 +1496,8 @@ impl App {
     }
 
     fn finish_file_loads_at(&mut self, now: Instant) {
-        for tab in &mut self.tabs {
+        let mut rejected = Vec::new();
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
             let FileState::Loading { receiver, started, deadline, reading, tail, dots } = &mut tab.file_state else { continue };
             let tail = *tail;
             let outcome = loop {
@@ -1366,6 +1507,11 @@ impl App {
                         break Some(Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "File load timed out")));
                     }
                     Ok(FileLoadEvent::Finished(result)) => break Some(result),
+                    Ok(FileLoadEvent::Binary) => {
+                        self.binary_files.push(tab.path.clone().expect("loading tab has a path"));
+                        rejected.push(index);
+                        break None;
+                    }
                     Err(TryRecvError::Empty) if *reading && now >= *deadline => {
                         break Some(Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "File load timed out")));
                     }
@@ -1375,6 +1521,9 @@ impl App {
                     }
                 }
             };
+            if rejected.last() == Some(&index) {
+                continue;
+            }
             let Some(outcome) = outcome else {
                 let elapsed = now.saturating_duration_since(*started);
                 let next_dots = ((elapsed.as_secs() + 2) % 3 + 1) as usize;
@@ -1403,6 +1552,47 @@ impl App {
                     tab.fail_load(error);
                 }
             }
+        }
+        for index in rejected.into_iter().rev() {
+            self.tabs.remove(index);
+            if index < self.active || self.active >= self.tabs.len() {
+                self.active = self.active.saturating_sub(1);
+            }
+        }
+        if self.tabs.is_empty() {
+            self.new_tab(None, String::new(), false, 0);
+        }
+    }
+
+    fn binary_file_ui(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.binary_files.first() else { return };
+        let icon = self.error_icon.get_or_insert_with(|| load_icon(ctx, "error", include_bytes!("assets/error.png")));
+        let mut close = false;
+        let frame = egui::Frame::window(&ctx.global_style()).inner_margin(0);
+        egui::Modal::new(egui::Id::unique("binary_file_dialog")).frame(frame).show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 32.0).clamp(0.0, 360.0));
+            egui::Frame::NONE.fill(ui.visuals().widgets.open.weak_bg_fill)
+                .inner_margin(egui::Margin::symmetric(12, 6)).show(ui, |ui| {
+                    ui.heading("Cannot open file");
+                });
+            egui::Frame::NONE.inner_margin(12).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    match &*icon {
+                        Ok(icon) => {
+                            let native = icon.size_vec2();
+                            ui.image((icon.id(), native * (32.0 / native.x.max(native.y))));
+                        }
+                        Err(error) => { ui.colored_label(Color32::LIGHT_RED, error); }
+                    }
+                    ui.add(egui::Label::new(format!("{} is a binary file, not currently supported.", path.display())).wrap());
+                });
+                ui.add_space(8.0);
+                close = ui.button("OK").clicked();
+            });
+        });
+        if close || ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.binary_files.remove(0);
+            self.focus_editor = self.browser.is_none();
         }
     }
 
@@ -1609,6 +1799,7 @@ impl App {
                         }
                         Err(error) => {
                             let message = format!("Cannot save {}: {error}", save.path.display());
+                            app_log!("{message}");
                             self.tabs[index].message = Some(message.clone());
                             if save.close_on_success && self.close_after_save == Some(save.tab_id) {
                                 if let Some(browser) = self.browser.as_mut() {
@@ -1619,6 +1810,7 @@ impl App {
                     }
                 } else if let Err(error) = result {
                     let message = format!("Cannot save {}: {error}", save.path.display());
+                    app_log!("{message}");
                     if !self.message.as_deref().is_some_and(|previous| previous.contains(&message)) {
                         self.message = Some(match self.message.take() {
                             Some(previous) => format!("{previous}; {message}"),
@@ -1631,6 +1823,7 @@ impl App {
                     save.timed_out = true;
                     save.close_on_success = false;
                     let message = format!("Save {} timed out; the write is still running", save.path.display());
+                    app_log!("{message}");
                     if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == save.tab_id) {
                         tab.message = Some(message.clone());
                     } else {
@@ -1962,6 +2155,166 @@ impl App {
         }
     }
 
+    #[cfg(windows)]
+    pub(crate) fn set_auto_update(&mut self, enabled: bool) {
+        let result = self.auto_update_path.as_deref()
+            .ok_or_else(|| std::io::Error::other("Cannot determine the application settings directory"))
+            .and_then(|path| save_auto_update(path, enabled));
+        match result {
+            Ok(()) => {
+                app_log!("Update checking {}", if enabled { "enabled" } else { "disabled" });
+                self.auto_update = enabled;
+                self.message = None;
+                if enabled {
+                    self.start_update_check();
+                    self.report_up_to_date = self.update_check.is_some();
+                } else {
+                    self.update_check = None;
+                    self.report_up_to_date = false;
+                    self.up_to_date_until = None;
+                    self.available_update = None;
+                    self.update_download = None;
+                }
+            }
+            Err(error) => {
+                app_log!("Cannot save the update check setting: {error}");
+                self.message = Some(format!("Cannot save update check setting: {error}"));
+            }
+        }
+    }
+
+    // Update checks run in the background and must never get in the way, so failures (for
+    // example when offline) are only logged.
+    #[cfg(windows)]
+    fn start_update_check(&mut self) {
+        if self.update_check.is_some() {
+            return;
+        }
+        if !self.auto_update {
+            app_log!("Update check skipped: checking for updates is disabled");
+            return;
+        }
+        if !cfg!(target_arch = "x86_64") {
+            app_log!("Update check skipped: no release is available for this architecture");
+            return;
+        }
+        match crate::update::start(self.ctx.clone()) {
+            Ok(receiver) => self.update_check = Some(receiver),
+            Err(error) => app_log!("Cannot start the update check: {error}"),
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn finish_update_check(&mut self, ctx: &egui::Context) {
+        let Some(receiver) = &self.update_check else { return };
+        match receiver.try_recv() {
+            Ok(result) => {
+                self.update_check = None;
+                let report = std::mem::take(&mut self.report_up_to_date);
+                // A failed check has already been logged by the worker.
+                if let Ok(version) = result {
+                    if version.is_none() && report {
+                        self.up_to_date_until = Some(Instant::now() + UP_TO_DATE_NOTICE);
+                        ctx.request_repaint();
+                    }
+                    self.available_update = version;
+                }
+            }
+            Err(TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_secs(1)),
+            Err(TryRecvError::Disconnected) => {
+                self.update_check = None;
+                self.report_up_to_date = false;
+                app_log!("The update check worker stopped unexpectedly");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn start_update_install(&mut self) {
+        if self.update_download.is_some() {
+            return;
+        }
+        let Some(version) = self.available_update.clone() else {
+            self.message = Some("Cannot install an update without an available release".into());
+            return;
+        };
+        app_log!("Update install requested for version {version}");
+        if let Err(error) = crate::restart_session::ensure_restartable(self) {
+            app_log!("Update not started: {error}");
+            self.message = Some(format!("Cannot install update: {error}"));
+            return;
+        }
+        match crate::update_download::start(version, self.ctx.clone()) {
+            Ok(receiver) => self.update_download = Some(receiver),
+            Err(error) => {
+                app_log!("Cannot start the update download: {error}");
+                self.message = Some(format!("Cannot start update download: {error}"));
+            }
+        }
+    }
+
+    // Once downloaded, the update is installed and RustEd restarts without confirmation. The
+    // session, including unsaved text, is saved first and restored by the restarted process.
+    #[cfg(windows)]
+    fn finish_update_download(&mut self, ctx: &egui::Context) {
+        let Some(receiver) = &self.update_download else { return };
+        if ctx.input(|input| input.viewport().close_requested()) {
+            return;
+        }
+        let staged = match receiver.try_recv() {
+            Ok(Ok(staged)) => staged,
+            Ok(Err(error)) => {
+                self.update_download = None;
+                self.message = Some(format!("Cannot download update: {error}"));
+                return;
+            }
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(500));
+                return;
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.update_download = None;
+                app_log!("The update download worker stopped unexpectedly");
+                self.message = Some("Update download worker stopped unexpectedly".into());
+                return;
+            }
+        };
+        self.update_download = None;
+        match self.install_update(&staged) {
+            Ok(()) => {
+                app_log!("Update installed; closing so the updated RustEd can take over");
+                self.quit_approved = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(error) => {
+                app_log!("Update not installed: {error}");
+                self.message = Some(format!("Cannot install update: {error}"));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    fn install_update(&self, staged: &crate::update_download::StagedUpdate) -> std::io::Result<()> {
+        let session = crate::restart_session::path()
+            .ok_or_else(|| std::io::Error::other("Cannot determine the application settings directory"))?;
+        let installed = std::env::current_exe()?;
+        self.install_update_with(&session, || crate::update_replace::replace_and_restart(staged.path(), &installed))
+    }
+
+    #[cfg(windows)]
+    fn install_update_with(
+        &self,
+        session: &Path,
+        replace_and_restart: impl FnOnce() -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        crate::restart_session::save(self, session)?;
+        replace_and_restart().map_err(|error| match std::fs::remove_file(session) {
+            Ok(()) => error,
+            // A stale session must not be restored over later edits.
+            Err(cleanup) => std::io::Error::other(format!("{error}; cannot remove {}: {cleanup}", session.display())),
+        })
+    }
+
     fn start_unsaved_prompt(&mut self, prompt: UnsavedPrompt) {
         self.unsaved_prompt = Some(prompt);
         self.prompt_needs_focus = true;
@@ -2175,6 +2528,88 @@ impl App {
 
 }
 
+#[cfg(all(test, windows))]
+mod update_install_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn directory() -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "rusted-install-test-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn session_is_saved_before_the_update_replaces_the_executable() {
+        let directory = directory();
+        let session = directory.join("session-restore.json");
+        let mut app = crate::tests::test_app();
+        app.tabs[0].text = "latest unsaved edit".into();
+        app.tabs[0].saved_text = "saved version".into();
+        app.tabs[0].dirty = true;
+        app.install_update_with(&session, || {
+            assert!(session.is_file());
+            Ok(())
+        }).unwrap();
+        let mut restored = crate::tests::test_app();
+        restored.tabs[0].text = String::new().into();
+        restored.tabs[0].saved_text.clear();
+        crate::restart_session::restore_file(&mut restored, &session).unwrap();
+        assert_eq!(restored.tabs[0].text, "latest unsaved edit");
+        assert_eq!(restored.tabs[0].saved_text, "saved version");
+        assert!(!session.exists());
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn failed_replacement_removes_the_saved_session() {
+        let directory = directory();
+        let session = directory.join("session-restore.json");
+        let app = crate::tests::test_app();
+        let error = app.install_update_with(&session, || Err(std::io::Error::other("cannot start"))).unwrap_err();
+        assert!(error.to_string().contains("cannot start"));
+        assert!(!session.exists());
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn busy_editor_is_not_replaced() {
+        let directory = directory();
+        let session = directory.join("session-restore.json");
+        let mut app = crate::tests::test_app();
+        app.open_browser();
+        let error = app.install_update_with(&session, || panic!("must not replace")).unwrap_err();
+        assert!(error.to_string().contains("dialog"));
+        assert!(!session.exists());
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn download_results_are_reported_and_clear_the_download() {
+        let ctx = egui::Context::default();
+        let mut app = crate::tests::test_app();
+        let (sender, receiver) = mpsc::channel();
+        app.update_download = Some(receiver);
+        app.finish_update_download(&ctx);
+        assert!(app.update_download.is_some());
+        sender.send(Err("offline".into())).unwrap();
+        app.finish_update_download(&ctx);
+        assert!(app.update_download.is_none());
+        assert_eq!(app.message.as_deref(), Some("Cannot download update: offline"));
+
+        let (sender, receiver) = mpsc::channel();
+        app.update_download = Some(receiver);
+        drop(sender);
+        app.finish_update_download(&ctx);
+        assert!(app.update_download.is_none());
+        assert!(app.message.as_deref().unwrap().contains("stopped unexpectedly"));
+    }
+}
+
 #[cfg(test)]
 mod file_saving_tests {
     use super::*;
@@ -2349,6 +2784,24 @@ mod file_saving_tests {
 #[cfg(test)]
 mod file_loading_tests {
     use super::*;
+
+    #[test]
+    fn binary_detection_keeps_text_and_finds_binary_data() {
+        for bytes in [
+            &b""[..],
+            &b"hello\tworld\r\n"[..],
+            "Unicode: \u{1f600}".as_bytes(),
+            &b"legacy text \xff"[..],
+        ] {
+            assert!(!is_binary(bytes), "{bytes:?}");
+        }
+        for bytes in [&b"text\0data"[..], &b"\x89PNG\r\n\x1a\n"[..], &b"\xff\xfe\xfd\xfc"[..]] {
+            assert!(is_binary(bytes), "{bytes:?}");
+        }
+        let mut bytes = vec![b'a'; 10_000];
+        bytes.push(0);
+        assert!(is_binary(&bytes));
+    }
 
     #[test]
     fn blocked_load_times_out_and_late_result_cannot_replace_retry() {

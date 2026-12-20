@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[cfg_attr(windows, derive(serde::Serialize, serde::Deserialize))]
 pub(crate) enum HighlightColor {
     DarkGray,
     DarkRed,

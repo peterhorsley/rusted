@@ -4,6 +4,27 @@ use std::path::{Path, PathBuf};
 
 pub(crate) const MAX_RECENT: usize = 10;
 
+#[cfg(windows)]
+pub(crate) fn load_auto_update(path: &Path) -> io::Result<bool> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error),
+    };
+    match text.trim() {
+        "enabled" => Ok(true),
+        "disabled" => Ok(false),
+        _ => Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid update check setting")),
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn save_auto_update(path: &Path, enabled: bool) -> io::Result<()> {
+    let parent = path.parent().ok_or_else(|| io::Error::other("Invalid settings path"))?;
+    std::fs::create_dir_all(parent)?;
+    std::fs::write(path, if enabled { "enabled" } else { "disabled" })
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum UnsavedEdits {
     #[default]

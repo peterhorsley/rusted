@@ -19,6 +19,7 @@ const MAX_MESSAGE: usize = 512 * 1024;
 const PAUSE: Duration = Duration::from_millis(10);
 
 pub(crate) fn report_error(error: &str) {
+    app_log!("Error dialog: {error}");
     let text: Vec<u16> = OsString::from(error).encode_wide().chain(Some(0)).collect();
     let title: Vec<u16> = OsString::from("RustEd").encode_wide().chain(Some(0)).collect();
     unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR); }
@@ -66,6 +67,18 @@ impl Instance {
             return Err(io::Error::last_os_error());
         }
         Self::acquire_at(directory, session)
+    }
+
+    // After an update the previous process may still be shutting down; wait for it instead of
+    // forwarding the restart to it.
+    pub(crate) fn acquire_after_restart() -> io::Result<Self> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match Self::acquire() {
+                Ok(Self::Secondary { .. }) | Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+                result => return result,
+            }
+        }
     }
 
     fn acquire_at(directory: &Path, session: u32) -> io::Result<Self> {
@@ -203,6 +216,7 @@ fn receive(stream: &mut LocalSocketStream, sender: &SyncSender<Result<Launch, St
         focus_error,
         window,
     };
+    app_log!("Received a launch request from another instance: file {:?}, tail {}", launch.file, launch.tail);
     sender.try_send(Ok(launch)).map_err(|error| io::Error::other(format!("Cannot queue launch request: {error}")))?;
     let result = transfer(stream, &mut [1], true, deadline);
     let repaint = wake_ui(wake);
@@ -222,19 +236,19 @@ pub(crate) fn listen(listener: LocalSocketListener, ctx: egui::Context, window: 
             match listener.accept() {
                 Ok(mut stream) => {
                     if let Err(error) = receive(&mut stream, &sender, &wake, window) {
-                        eprintln!("Cannot receive launch request: {error}");
+                        app_log!("Cannot receive launch request: {error}");
                         if sender.try_send(Err(format!("Cannot receive launch request: {error}"))).is_ok() {
                             if let Err(error) = wake_ui(&wake) {
-                                eprintln!("Cannot notify UI: {error}");
+                                app_log!("Cannot notify UI: {error}");
                             }
                         }
                     }
                 }
                 Err(error) => {
-                    eprintln!("Cannot accept launch requests: {error}");
+                    app_log!("Cannot accept launch requests: {error}");
                     if sender.try_send(Err(format!("Cannot accept launch requests: {error}"))).is_ok() {
                         if let Err(error) = wake_ui(&wake) {
-                            eprintln!("Cannot notify UI: {error}");
+                            app_log!("Cannot notify UI: {error}");
                         }
                     }
                     break;

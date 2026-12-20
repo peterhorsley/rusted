@@ -83,6 +83,35 @@ jobs:
             throw "Executable version does not match tag $env:VERSION_TAG`: $($version.FileVersion), $($version.ProductVersion), $numeric"
           }
 
+      - name: Install Minisign
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP "minisign-2.0.1-win64.zip"
+          Invoke-WebRequest -Uri "https://github.com/jedisct1/minisign/releases/download/2.0.1/minisign-2.0.1-win64.zip" -OutFile $archive
+          $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+          if ($hash -cne "C96DBA875B7B8AD9C0E5F1341182EE1854F03F8B0315DFD7FAA39A9770297BF9") {
+            throw "Minisign archive checksum mismatch."
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $env:RUNNER_TEMP
+
+      - name: Sign release
+        shell: pwsh
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+          VERSION_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          $hostLine = @(rustc -vV | Where-Object { $_ -ceq "host: x86_64-pc-windows-msvc" })
+          if ($LASTEXITCODE -ne 0 -or $hostLine.Count -ne 1) {
+            throw "Unexpected Rust build host; refusing to sign for the wrong target."
+          }
+          .\.github\scripts\sign-release.ps1 `
+            -Minisign (Join-Path $env:RUNNER_TEMP "minisign-win64\x86_64\minisign.exe") `
+            -PublicKey ".github\release-signing.pub" `
+            -Executable "target\release\RustEd.exe" `
+            -Version $env:VERSION_TAG.TrimStart('v') `
+            -TempDirectory $env:RUNNER_TEMP
+
       - name: Push version tag
         shell: pwsh
         env:
@@ -99,6 +128,7 @@ jobs:
         run: |
           $tag = $env:VERSION_TAG
           $exe = "target\release\RustEd.exe"
+          $signature = "$exe.minisig"
           $version = (Get-Item -LiteralPath $exe).VersionInfo
           $title = "RustEd v$($version.FileMajorPart).$($version.FileMinorPart).$($version.FileBuildPart)"
           $releaseLines = @(gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --paginate --jq '.[] | [.tag_name, (.draft | tostring)] | @tsv')
@@ -114,13 +144,14 @@ jobs:
             $release = gh release view $tag --repo $env:GITHUB_REPOSITORY --json isDraft,assets | ConvertFrom-Json
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             if (-not $release.isDraft) {
-              if (-not ($release.assets | Where-Object { $_.name -ceq "RustEd.exe" })) {
-                throw "Published release $tag is missing RustEd.exe; repair it manually."
+              if (-not ($release.assets | Where-Object { $_.name -ceq "RustEd.exe" }) -or
+                  -not ($release.assets | Where-Object { $_.name -ceq "RustEd.exe.minisig" })) {
+                throw "Published release $tag is missing an executable or signature; repair it manually."
               }
               Write-Host "Release $tag is already published."
               exit 0
             }
-            gh release upload $tag $exe --repo $env:GITHUB_REPOSITORY --clobber
+            gh release upload $tag $exe $signature --repo $env:GITHUB_REPOSITORY --clobber
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
             $releasedCommits = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
@@ -159,6 +190,6 @@ jobs:
           if ($existingRelease.Count -eq 1) {
             gh release edit $tag --repo $env:GITHUB_REPOSITORY --draft=false --prerelease=false --latest=$latest --title $title
           } else {
-            gh release create $tag $exe --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --latest=$latest --title $title --notes-file $notesPath
+            gh release create $tag $exe $signature --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --latest=$latest --title $title --notes-file $notesPath
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

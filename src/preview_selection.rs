@@ -6,6 +6,7 @@ use eframe::egui::{self, FontId, Key, Modifiers};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(windows, derive(serde::Serialize, serde::Deserialize))]
 struct Point {
     line: usize,
     byte: usize,
@@ -13,6 +14,7 @@ struct Point {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(windows, derive(serde::Serialize, serde::Deserialize))]
 struct RectPoint {
     point: Point,
     x: f32,
@@ -20,6 +22,7 @@ struct RectPoint {
 }
 
 #[derive(Clone)]
+#[cfg_attr(windows, derive(serde::Serialize, serde::Deserialize))]
 enum Selection {
     Linear { anchor: Point, head: Point },
     Rectangular { anchor: RectPoint, head: RectPoint },
@@ -27,6 +30,7 @@ enum Selection {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(windows, derive(serde::Serialize, serde::Deserialize))]
 struct ColumnCaret {
     point: Point,
     padding: usize,
@@ -51,6 +55,47 @@ pub(crate) struct PreviewSelection {
     scroll_to_cursor: bool,
     last_interaction_time: f64,
     caret_column: Option<(u64, Point, usize)>,
+}
+
+#[cfg(windows)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SelectionSnapshot(Selection);
+
+#[cfg(windows)]
+impl SelectionSnapshot {
+    pub(crate) fn validate(&self, text: &str) -> bool {
+        let mut points = Vec::new();
+        match &self.0 {
+            Selection::Linear { anchor, head } => points.extend([*anchor, *head]),
+            Selection::Rectangular { anchor, head } => {
+                if !anchor.x.is_finite() || !head.x.is_finite() {
+                    return false;
+                }
+                points.extend([anchor.point, head.point]);
+            }
+            Selection::Carets { points: carets, primary } => {
+                if carets.is_empty() || *primary >= carets.len() {
+                    return false;
+                }
+                points.extend(carets.iter().map(|caret| caret.point));
+            }
+        }
+        points.sort_unstable_by_key(|point| point.line);
+        let mut lines = text.split('\n');
+        let mut current = 0;
+        let mut line = lines.next().expect("split always yields a line");
+        for point in points {
+            while current < point.line {
+                let Some(next) = lines.next() else { return false };
+                current += 1;
+                line = next;
+            }
+            if point.byte > line.len() || !line.is_char_boundary(point.byte) {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 struct EditRecord {
@@ -78,6 +123,18 @@ pub(crate) enum InputAction {
 }
 
 impl PreviewSelection {
+    #[cfg(windows)]
+    pub(crate) fn snapshot(&self, revision: u64) -> Option<SelectionSnapshot> {
+        (self.revision == revision).then(|| self.selection.clone()).flatten().map(SelectionSnapshot)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn restore_snapshot(&mut self, snapshot: Option<SelectionSnapshot>, revision: u64) {
+        *self = Self::default();
+        self.selection = snapshot.map(|snapshot| snapshot.0);
+        self.revision = revision;
+    }
+
     pub(crate) fn has_selection(&self) -> bool {
         match &self.selection {
             Some(Selection::Linear { anchor, head }) => (anchor.line, anchor.byte) != (head.line, head.byte),
