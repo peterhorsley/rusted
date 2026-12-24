@@ -206,6 +206,9 @@ pub(crate) struct Browser {
     pub(crate) name: String,
     pub(crate) error: Option<String>,
     pub(crate) focus_name: bool,
+    // Save mode edits one combined path; it is kept in step with `dir_input` and `name`.
+    pub(crate) path_input: String,
+    pub(crate) path_synced: (String, String),
     pub(crate) focus_path: u8,
     pub(crate) sort_column: SortColumn,
     pub(crate) sort_direction: SortDirection,
@@ -220,6 +223,23 @@ pub(crate) struct Browser {
     pub(crate) probe: Option<(PathBuf, Instant, Receiver<std::io::Result<std::fs::Metadata>>)>,
     pub(crate) probe_due: Option<Instant>,
     pub(crate) probe_retry: Option<Instant>,
+    // An existing file confirmed by the background probe for the path typed in Open mode.
+    pub(crate) file_target: Option<PathBuf>,
+    // Set when Enter was pressed before the probe finished; opens the file once it is confirmed.
+    pub(crate) open_on_probe: bool,
+}
+
+// Probing each drive letter with Path::exists can block for many seconds on disconnected network drives,
+// so Windows reports the mounted drives as a bitmask instead.
+#[cfg(windows)]
+fn drive_roots() -> Vec<String> {
+    let mask = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
+    (0..26u8).filter(|bit| mask & (1 << bit) != 0).map(|bit| format!("{}:\\", (b'A' + bit) as char)).collect()
+}
+
+#[cfg(not(windows))]
+fn drive_roots() -> Vec<String> {
+    (b'A'..=b'Z').map(|c| format!("{}:\\", c as char)).filter(|d| Path::new(d).exists()).collect()
 }
 
 impl Browser {
@@ -236,9 +256,11 @@ impl Browser {
             entries: Vec::new(),
             name,
             error: None,
-            focus_name: true,
+            focus_name: false,
+            path_input: String::new(),
+            path_synced: Default::default(),
             // Closing the File menu can restore its focus on the following frame.
-            focus_path: if mode == BrowserMode::Open { 2 } else { 0 },
+            focus_path: 2,
             sort_column: SortColumn::Name,
             sort_direction: SortDirection::Ascending,
             sort_initialized: false,
@@ -252,6 +274,8 @@ impl Browser {
             probe: None,
             probe_due: None,
             probe_retry: None,
+            file_target: None,
+            open_on_probe: false,
         };
         b.refresh();
         b
@@ -264,18 +288,23 @@ impl Browser {
         } else {
             dir.to_string_lossy().into_owned()
         };
-        self.refresh();
+        self.refresh_with(true);
         self.scroll_to_entry = true;
     }
 
     pub(crate) fn refresh(&mut self) {
+        self.refresh_with(self.mode == BrowserMode::SaveAs);
+    }
+
+    // Listing a slow or disconnected network location can block for a long time, so navigation lists in the background.
+    fn refresh_with(&mut self, background: bool) {
         self.typeahead.clear();
         self.typeahead_time = None;
         self.entries.clear();
         self.selected_entry = None;
         self.error = None;
         self.dir_valid = false;
-        if self.mode == BrowserMode::SaveAs {
+        if background && (self.mode == BrowserMode::SaveAs || !self.dir.as_os_str().is_empty()) {
             let dir = self.dir.clone();
             let (sender, receiver) = mpsc::channel();
             match std::thread::Builder::new().name("directory-list".into()).spawn(move || {
@@ -292,16 +321,13 @@ impl Browser {
         }
         if self.dir.as_os_str().is_empty() {
             self.dir_valid = true;
-            for c in b'A'..=b'Z' {
-                let d = format!("{}:\\", c as char);
-                if Path::new(&d).exists() {
-                    self.entries.push(BrowserEntry {
-                        name: d,
-                        is_dir: true,
-                        size: None,
-                        modified: None,
-                    });
-                }
+            for d in drive_roots() {
+                self.entries.push(BrowserEntry {
+                    name: d,
+                    is_dir: true,
+                    size: None,
+                    modified: None,
+                });
             }
             self.sort_entries();
             return;
@@ -415,24 +441,37 @@ impl Browser {
                         self.go(path);
                         ctx.request_repaint_after(Duration::from_millis(100));
                     } else if Path::new(&self.dir_input) == path {
-                        self.probe_retry = Some(Instant::now() + Duration::from_secs(1));
+                        if self.mode == BrowserMode::Open && metadata.is_file() {
+                            self.error = None;
+                            self.file_target = Some(path);
+                        } else {
+                            self.open_on_probe = false;
+                            self.probe_retry = Some(Instant::now() + Duration::from_secs(1));
+                        }
+                        ctx.request_repaint();
                     }
                 }
                 Ok(Err(error)) => {
                     if Path::new(&self.dir_input) == path {
                         self.error = Some(format!("Cannot access {}: {error}", path.display()));
-                        self.probe_retry = Some(Instant::now() + Duration::from_secs(1));
+                        self.open_on_probe = false;
+                        if self.mode == BrowserMode::SaveAs {
+                            self.probe_retry = Some(Instant::now() + Duration::from_secs(1));
+                        }
+                        ctx.request_repaint();
                     }
                     self.probe = None;
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.probe = None;
+                    self.open_on_probe = false;
                     self.error = Some("Directory check stopped unexpectedly".into());
                 }
                 Err(TryRecvError::Empty) if Instant::now() >= *deadline => {
                     if Path::new(&self.dir_input) == path {
                         self.error = Some(format!("Directory check for {} timed out", path.display()));
                     }
+                    self.open_on_probe = false;
                     self.probe = None;
                 }
                 Err(TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(100)),
@@ -1046,16 +1085,12 @@ impl App {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             #[cfg(windows)]
             if let Some(version) = &self.available_update {
-                let cancel = ui.button("Cancel").clicked();
                 let install = ui.add_enabled(self.update_download.is_none(), egui::Button::new("Install"))
                     .on_disabled_hover_text("Update download in progress")
                     .clicked();
                 ui.label(if self.update_download.is_some() { "Downloading update..." } else { "Update available" })
                     .on_hover_text(format!("Version {version}"));
-                if cancel {
-                    self.available_update = None;
-                    self.update_download = None;
-                } else if install {
+                if install {
                     self.start_update_install();
                 }
             }
@@ -1072,8 +1107,9 @@ impl App {
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 let (total, caret, matches) = virtual_status;
                 let (line, column) = caret.map_or(("-".to_owned(), "-".to_owned()), |(line, column)| {
-                    (line.to_string(), column.to_string())
+                    (crate::toolbar::format_byte_count(line as u64), column.to_string())
                 });
+                let total = crate::toolbar::format_byte_count(total as u64);
                 let status = format!("Lines: {total}    Ln: {line}    Col: {column}");
                 if reserve_update_space {
                     ui.add(egui::Label::new(&status).truncate()).on_hover_text(&status);
@@ -1081,7 +1117,7 @@ impl App {
                     ui.label(status);
                 }
                 if let Some(matches) = matches {
-                    let status = format!("Matching lines: {matches}");
+                    let status = format!("Matching lines: {}", crate::toolbar::format_byte_count(matches as u64));
                     if reserve_update_space {
                         ui.add(egui::Label::new(&status).truncate()).on_hover_text(&status);
                     } else {
@@ -1859,6 +1895,7 @@ impl App {
             .get(self.active)
             .and_then(|t| t.path.as_ref())
             .and_then(|p| p.parent().map(Path::to_path_buf))
+            .or_else(std::env::home_dir)
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_default()
     }

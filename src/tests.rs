@@ -256,7 +256,9 @@ fn browser_enter_opens_existing_file_path_without_editing_it() {
             events.push(key_event(Key::Enter, Modifiers::NONE));
         }
         browser_frame(&ctx, &mut app, events);
-        if !same_frame {
+        if same_frame {
+            browser_frame(&ctx, &mut app, vec![]);
+        } else {
             browser_frame(&ctx, &mut app, vec![key_event(Key::Enter, Modifiers::NONE)]);
         }
         assert!(app.browser.is_none(), "already_open={already_open}, same_frame={same_frame}");
@@ -282,15 +284,11 @@ fn browser_path_tab_missing_path_and_save_as_keep_listing_behavior() {
     for (mode, exists, key) in [
         (BrowserMode::Open, true, Key::Tab),
         (BrowserMode::Open, false, Key::Enter),
-        (BrowserMode::SaveAs, true, Key::Enter),
     ] {
         let ctx = egui::Context::default();
         let mut app = test_app();
         app.browser = Some(Browser::new(mode, std::env::temp_dir(), "save.txt".into()));
         browser_frame(&ctx, &mut app, vec![]);
-        if mode == BrowserMode::SaveAs {
-            ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("browser_path")));
-        }
         browser_frame(&ctx, &mut app, vec![key_event(Key::A, Modifiers::COMMAND)]);
         let input = if exists { path.clone() } else { path.with_extension("missing") };
         browser_frame(&ctx, &mut app, vec![egui::Event::Paste(input.to_string_lossy().into_owned())]);
@@ -315,21 +313,18 @@ fn save_browser_requires_the_displayed_path_to_be_an_existing_directory() {
     std::fs::create_dir_all(&destination).unwrap();
     std::fs::write(&file, "file").unwrap();
     std::fs::write(&untitled, "original").unwrap();
-    for path in [dir.join("missing").to_string_lossy().into_owned(), file.to_string_lossy().into_owned(), String::new()] {
+    for path in [dir.join("missing").to_string_lossy().into_owned(), file.to_string_lossy().into_owned()] {
         let ctx = egui::Context::default();
         let mut app = test_app();
         app.browser = Some(Browser::new(BrowserMode::SaveAs, dir.clone(), "Untitled".into()));
         browser_frame(&ctx, &mut app, vec![]);
         ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("browser_path")));
         browser_frame(&ctx, &mut app, vec![key_event(Key::A, Modifiers::COMMAND)]);
-        if path.is_empty() {
-            browser_frame(&ctx, &mut app, vec![key_event(Key::Backspace, Modifiers::NONE)]);
-        } else {
-            browser_frame(&ctx, &mut app, vec![egui::Event::Paste(path.clone())]);
-        }
+        let typed = format!("{path}{}Untitled", std::path::MAIN_SEPARATOR);
+        browser_frame(&ctx, &mut app, vec![egui::Event::Paste(typed)]);
         assert_eq!(app.browser.as_ref().unwrap().dir_input, path);
+        assert_eq!(app.browser.as_ref().unwrap().name, "Untitled");
         assert_eq!(app.browser.as_ref().unwrap().dir, dir);
-        app.browser.as_mut().unwrap().focus_name = true;
         browser_frame(&ctx, &mut app, vec![]);
         browser_frame(&ctx, &mut app, vec![key_event(Key::Enter, Modifiers::NONE)]);
         assert!(app.browser.is_some(), "Enter must not save with path {path:?}");
@@ -341,7 +336,7 @@ fn save_browser_requires_the_displayed_path_to_be_an_existing_directory() {
 
         ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("browser_path")));
         browser_frame(&ctx, &mut app, vec![key_event(Key::A, Modifiers::COMMAND)]);
-        browser_frame(&ctx, &mut app, vec![egui::Event::Paste(destination.to_string_lossy().into_owned())]);
+        browser_frame(&ctx, &mut app, vec![egui::Event::Paste(destination.join("Untitled").to_string_lossy().into_owned())]);
         let output = browser_frame(&ctx, &mut app, vec![]);
         browser_click(&ctx, &mut app, find_label(&output, "Save"));
         assert!(app.browser.is_none());
@@ -356,7 +351,7 @@ fn save_browser_requires_the_displayed_path_to_be_an_existing_directory() {
     browser_frame(&ctx, &mut app, vec![]);
     ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("browser_path")));
     browser_frame(&ctx, &mut app, vec![key_event(Key::A, Modifiers::COMMAND)]);
-    browser_frame(&ctx, &mut app, vec![egui::Event::Paste(later.to_string_lossy().into_owned())]);
+    browser_frame(&ctx, &mut app, vec![egui::Event::Paste(later.join("Untitled").to_string_lossy().into_owned())]);
     std::fs::create_dir(&later).unwrap();
     assert_eq!(app.browser.as_ref().unwrap().dir, dir);
     app.browser.as_mut().unwrap().path_changed();
@@ -761,9 +756,12 @@ fn browser_backspace_navigates_up_from_listing() {
         app.browser = Some(Browser::new(mode, child.clone(), "name.txt".into()));
         browser_frame(&ctx, &mut app, vec![]);
         if mode == BrowserMode::SaveAs {
-            ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("browser_path")));
+            browser_frame(&ctx, &mut app, vec![]);
+            ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("browser_table")));
+            browser_frame(&ctx, &mut app, vec![]);
+        } else {
+            browser_frame(&ctx, &mut app, vec![key_event(Key::Tab, Modifiers::NONE)]);
         }
-        browser_frame(&ctx, &mut app, vec![key_event(Key::Tab, Modifiers::NONE)]);
         browser_frame(&ctx, &mut app, vec![key_event(Key::Backspace, Modifiers::NONE)]);
         let browser = app.browser.as_ref().unwrap();
         assert_eq!(browser.dir, dir);
@@ -802,6 +800,155 @@ fn browser_backspace_edits_path_and_save_name() {
     assert_eq!(app.browser.as_ref().unwrap().name, "sample.tx9");
 }
 
+#[cfg(windows)]
+#[test]
+fn save_browser_top_lists_drives_without_probing_each_letter() {
+    let mut browser = Browser::new(BrowserMode::SaveAs, std::env::temp_dir(), String::new());
+    browser.top();
+    let ctx = egui::Context::default();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while browser.listing.is_some() {
+        assert!(std::time::Instant::now() < deadline, "drive listing did not finish");
+        browser.poll_directory(&ctx);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(browser.error, None);
+    assert!(browser.dir_valid);
+    assert!(browser.entries.iter().any(|entry| entry.is_dir && entry.name.len() == 3 && entry.name.ends_with(":\\")));
+}
+
+#[test]
+fn open_browser_has_path_field_below_the_listing_with_open_and_cancel_buttons() {
+    let dir = std::env::temp_dir().join(format!(
+        "rusted-open-bottom-path-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    let child = dir.join("child");
+    std::fs::create_dir_all(&child).unwrap();
+    let file = dir.join("opened.txt");
+    std::fs::write(&file, "from disk").unwrap();
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.browser = Some(Browser::new(BrowserMode::Open, dir.clone(), String::new()));
+    browser_frame(&ctx, &mut app, vec![]);
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    let (path, open, cancel, header, up) = (
+        find_label(&output, "Path:"), find_label(&output, "Open"), find_label(&output, "Cancel"),
+        find_label(&output, "Date"), find_label(&output, "Up"),
+    );
+    assert!(path.y > header.y && path.y > up.y, "path field must be below the listing");
+    assert!((path.y - open.y).abs() < 2.0 && (open.y - cancel.y).abs() < 2.0);
+    assert!(path.x < open.x && open.x < cancel.x);
+    assert!(output.shapes.iter().filter(|shape| matches!(&shape.shape, egui::Shape::Text(text)
+        if text.galley.job.text == "Cancel")).count() == 1);
+    assert!(ctx.memory(|memory| memory.has_focus(egui::Id::unique("browser_path"))));
+
+    ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("browser_path")));
+    browser_frame(&ctx, &mut app, vec![key_event(Key::A, Modifiers::COMMAND)]);
+    browser_frame(&ctx, &mut app, vec![egui::Event::Paste(child.to_string_lossy().into_owned())]);
+    assert_eq!(app.browser.as_ref().unwrap().dir, child);
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    browser_click(&ctx, &mut app, find_label(&output, "Open"));
+    assert!(app.browser.is_some(), "Open on a directory keeps the browser open");
+
+    ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("browser_path")));
+    browser_frame(&ctx, &mut app, vec![key_event(Key::A, Modifiers::COMMAND)]);
+    browser_frame(&ctx, &mut app, vec![egui::Event::Paste(dir.join("missing.txt").to_string_lossy().into_owned())]);
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    assert!(app.browser.as_ref().unwrap().error.as_deref().is_some_and(|error| error.starts_with("Cannot access")));
+    assert!(app.browser.as_ref().unwrap().file_target.is_none());
+    browser_click(&ctx, &mut app, find_label(&output, "Open"));
+    assert!(app.browser.is_some(), "Open is disabled for an inaccessible path");
+    browser_frame(&ctx, &mut app, vec![key_event(Key::Enter, Modifiers::NONE)]);
+    assert!(app.browser.is_some());
+
+    ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("browser_path")));
+    browser_frame(&ctx, &mut app, vec![key_event(Key::A, Modifiers::COMMAND)]);
+    browser_frame(&ctx, &mut app, vec![egui::Event::Paste(file.to_string_lossy().into_owned())]);
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    browser_click(&ctx, &mut app, find_label(&output, "Open"));
+    assert!(app.browser.is_none());
+    assert_eq!(app.tabs[app.active].path.as_deref(), Some(file.as_path()));
+    assert_eq!(app.tabs[app.active].text.as_str(), "from disk");
+    std::fs::remove_file(file).unwrap();
+    std::fs::remove_dir(child).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn browser_without_a_file_starts_in_the_home_directory() {
+    let mut app = test_app();
+    let home = std::env::home_dir().expect("home directory");
+    assert_eq!(app.start_dir(), home);
+    app.open_browser();
+    assert_eq!(app.browser.as_ref().unwrap().dir, home);
+    app.close_browser();
+    app.save_as();
+    assert_eq!(app.browser.as_ref().unwrap().dir, home);
+    let dir = std::env::temp_dir();
+    app.tabs[0].path = Some(dir.join("existing.txt"));
+    assert_eq!(app.start_dir(), dir, "a file's own folder still wins");
+}
+
+#[test]
+fn save_browser_uses_one_path_field_below_the_listing_with_selected_text() {
+    let dir = std::env::temp_dir().join(format!(
+        "rusted-save-single-path-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.browser = Some(Browser::new(BrowserMode::SaveAs, dir.clone(), "saved.txt".into()));
+    browser_frame(&ctx, &mut app, vec![]);
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    let full = dir.join("saved.txt").to_string_lossy().into_owned();
+    assert_eq!(app.browser.as_ref().unwrap().path_input, full);
+    let texts = output.shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+        _ => None,
+    }).collect::<Vec<_>>();
+    assert!(!texts.iter().any(|text| text == "Name:"), "{texts:?}");
+    assert_eq!(texts.iter().filter(|text| *text == "Path:").count(), 1);
+    assert!(texts.contains(&full));
+    let (path, save, cancel, header) = (
+        find_label(&output, "Path:"), find_label(&output, "Save"), find_label(&output, "Cancel"), find_label(&output, "Date"),
+    );
+    assert!(path.y > header.y, "path field must be below the listing");
+    assert!((path.y - save.y).abs() < 2.0 && (save.y - cancel.y).abs() < 2.0);
+    assert!(path.x < save.x && save.x < cancel.x);
+    assert!(output.shapes.iter().all(|shape| !matches!(&shape.shape, egui::Shape::Text(text)
+        if text.galley.job.text == "Cancel" && (text.pos.y - cancel.y).abs() > 20.0)), "Cancel is only shown beside the path");
+    let path_id = egui::Id::unique("browser_path");
+    assert!(ctx.memory(|memory| memory.has_focus(path_id)));
+    let range = egui::text_edit::TextEditState::load(&ctx, path_id).unwrap().cursor.char_range().unwrap();
+    let (low, high) = (range.primary.index.min(range.secondary.index), range.primary.index.max(range.secondary.index));
+    assert_eq!((usize::from(low), usize::from(high)), (0, full.chars().count()));
+
+    let renamed = dir.join("renamed.txt");
+    browser_frame(&ctx, &mut app, vec![egui::Event::Paste(renamed.to_string_lossy().into_owned())]);
+    assert_eq!(app.browser.as_ref().unwrap().name, "renamed.txt");
+    assert_eq!(app.browser.as_ref().unwrap().dir_input, dir.to_string_lossy());
+    browser_frame(&ctx, &mut app, vec![key_event(Key::Enter, Modifiers::NONE)]);
+    assert!(app.browser.is_none());
+    assert_eq!(std::fs::read_to_string(&renamed).unwrap(), "abcdefghij\nabcdefghij\nabcdefghij\nabcdefghij");
+    std::fs::remove_file(renamed).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn save_path_split_and_join_round_trip() {
+    use crate::toolbar::{join_save_path, split_save_path};
+    let sep = std::path::MAIN_SEPARATOR;
+    assert_eq!(join_save_path("C:\\a", "b.txt"), format!("C:\\a{sep}b.txt"));
+    assert_eq!(join_save_path("C:\\", "b.txt"), "C:\\b.txt");
+    assert_eq!(join_save_path("", "b.txt"), "b.txt");
+    assert_eq!(split_save_path("C:\\a\\b.txt", "x"), ("C:\\a".to_owned(), "b.txt".to_owned()));
+    assert_eq!(split_save_path("C:\\a\\", "x"), ("C:\\a".to_owned(), String::new()));
+    assert_eq!(split_save_path("C:\\b.txt", "x"), ("C:\\".to_owned(), "b.txt".to_owned()));
+    assert_eq!(split_save_path("b.txt", "x"), ("x".to_owned(), "b.txt".to_owned()));
+}
+
 #[test]
 fn browser_typeahead_matches_and_expires() {
     for mode in [BrowserMode::Open, BrowserMode::SaveAs] {
@@ -818,9 +965,12 @@ fn browser_typeahead_matches_and_expires() {
         app.browser = Some(browser);
         browser_frame_at(&ctx, &mut app, vec![], Some(0.0));
         if mode == BrowserMode::SaveAs {
-            ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("browser_path")));
+            browser_frame_at(&ctx, &mut app, vec![], Some(0.005));
+            ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("browser_table")));
+            browser_frame_at(&ctx, &mut app, vec![], Some(0.01));
+        } else {
+            browser_frame_at(&ctx, &mut app, vec![key_event(Key::Tab, Modifiers::NONE)], Some(0.01));
         }
-        browser_frame_at(&ctx, &mut app, vec![key_event(Key::Tab, Modifiers::NONE)], Some(0.01));
         let typed = |text: &str| vec![egui::Event::Text(text.into())];
         browser_frame_at(&ctx, &mut app, typed("A"), Some(0.1));
         assert_eq!(app.browser.as_ref().unwrap().selected_entry, Some(80));
@@ -847,10 +997,15 @@ fn browser_typeahead_matches_and_expires() {
         browser_frame_at(&ctx, &mut app, typed("z"), Some(2.5));
         assert_eq!(app.browser.as_ref().unwrap().selected_entry, Some(82));
         assert_eq!(app.browser.as_ref().unwrap().typeahead, "z");
-        browser_frame_at(&ctx, &mut app, vec![key_event(Key::Tab, Modifiers::SHIFT)], Some(2.51));
+        if mode == BrowserMode::SaveAs {
+            ctx.memory_mut(|memory| memory.request_focus(egui::Id::unique("browser_path")));
+            browser_frame_at(&ctx, &mut app, vec![], Some(2.51));
+        } else {
+            browser_frame_at(&ctx, &mut app, vec![key_event(Key::Tab, Modifiers::SHIFT)], Some(2.51));
+        }
         browser_frame_at(&ctx, &mut app, typed("new-path"), Some(2.52));
         let browser = app.browser.as_ref().unwrap();
-        assert!(browser.dir_input.contains("new-path"));
+        assert!(browser.dir_input.contains("new-path") || browser.path_input.contains("new-path"));
         assert!(browser.typeahead.is_empty());
     }
 }
@@ -1142,7 +1297,7 @@ fn dropped_files_open_once_in_tabs_and_preserve_existing_edits() {
     app.tabs[0].dirty = true;
     app.browser = Some(Browser {
         mode: BrowserMode::Open, dir: PathBuf::new(), entries: Vec::new(),
-        name: String::new(), error: None, focus_name: false,
+        name: String::new(), error: None, focus_name: false, path_input: String::new(), path_synced: Default::default(), file_target: None, open_on_probe: false,
         ..Browser::new(BrowserMode::Open, PathBuf::new(), String::new())
     });
     let dir = std::env::temp_dir();
@@ -1236,7 +1391,7 @@ fn browser_escape_does_not_cancel_nonmodal_transparency() {
     let mut app = test_app();
     app.browser = Some(Browser {
         mode: BrowserMode::Open, dir: PathBuf::new(), entries: Vec::new(),
-        name: String::new(), error: None, focus_name: false,
+        name: String::new(), error: None, focus_name: false, path_input: String::new(), path_synced: Default::default(), file_target: None, open_on_probe: false,
         ..Browser::new(BrowserMode::Open, PathBuf::new(), String::new())
     });
     app.transparency.open();
@@ -2086,6 +2241,42 @@ fn virtual_editing_rectangle_multiline_paste_is_atomic() {
     frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)], false);
     frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)], false);
     assert_eq!(app.tabs[0].text, "abcdef\nabcdef\nabcdef");
+}
+
+#[test]
+fn virtual_editing_rectangle_copy_pastes_as_a_block() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.tabs[0].text = "abcdef\nabcdef\nxy".into();
+    let output = frame(&ctx, &mut app, vec![], false);
+    let rows = output.shapes.iter().filter_map(|shape| match &shape.shape {
+        egui::Shape::Text(row) if row.galley.job.text == "abcdef" => Some(row),
+        _ => None,
+    }).collect::<Vec<_>>();
+    let point = |line: usize, glyph: usize| {
+        let row = &rows[line].galley.rows[0];
+        rows[line].pos + egui::vec2(row.glyphs[glyph].pos.x, row.rect().center().y)
+    };
+    select_virtual_rectangle(&ctx, &mut app, point(0, 1), point(1, 4));
+    let copy = frame(&ctx, &mut app, vec![egui::Event::Copy], false);
+    assert!(copy.platform_output.commands.iter().any(|command| matches!(
+        command, egui::OutputCommand::CopyText(text) if text == "bcd\nbcd"
+    )));
+    frame(&ctx, &mut app, vec![key_event(Key::Home, Modifiers::COMMAND)], false);
+    frame(&ctx, &mut app, vec![egui::Event::Paste("bcd\r\nbcd".into())], false);
+    assert_eq!(app.tabs[0].text, "bcdabcdef\nbcdabcdef\nxy");
+    frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)], false);
+    assert_eq!(app.tabs[0].text, "abcdef\nabcdef\nxy");
+    frame(&ctx, &mut app, vec![key_event(Key::End, Modifiers::COMMAND)], false);
+    frame(&ctx, &mut app, vec![egui::Event::Paste("bcd\nbcd".into())], false);
+    assert_eq!(app.tabs[0].text, "abcdef\nabcdef\nxybcd\n  bcd");
+    frame(&ctx, &mut app, vec![egui::Event::Text("!".into())], false);
+    assert_eq!(app.tabs[0].text, "abcdef\nabcdef\nxybcd\n  bcd!");
+    frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)], false);
+    frame(&ctx, &mut app, vec![key_event(Key::Z, Modifiers::COMMAND)], false);
+    assert_eq!(app.tabs[0].text, "abcdef\nabcdef\nxy");
+    frame(&ctx, &mut app, vec![egui::Event::Paste("1\n2".into())], false);
+    assert_eq!(app.tabs[0].text, "abcdef\nabcdef\nxy1\n2", "text not from a rectangular copy pastes normally");
 }
 
 #[test]
@@ -4316,6 +4507,49 @@ fn filter_frame(ctx: &egui::Context, app: &mut App, events: Vec<egui::Event>) ->
 }
 
 #[test]
+fn find_bar_enter_runs_search_and_replace_and_tab_follows_the_fixed_order() {
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.tabs[0].text = "abc\nabd".into();
+    app.tabs[0].saved_text = app.tabs[0].text.to_string();
+    app.tabs[0].filter_open = true;
+    app.tabs[0].focus_filter = true;
+    filter_frame(&ctx, &mut app, vec![]);
+    filter_frame(&ctx, &mut app, vec![]);
+    let focused = |ctx: &egui::Context| ctx.memory(|memory| memory.focused());
+    let tab = |ctx: &egui::Context, app: &mut App, modifiers| {
+        filter_frame(ctx, app, vec![key_event(Key::Tab, modifiers)]);
+        filter_frame(ctx, app, vec![]);
+        focused(ctx)
+    };
+    filter_frame(&ctx, &mut app, vec![egui::Event::Text("ab".into())]);
+    filter_frame(&ctx, &mut app, vec![key_event(Key::Enter, Modifiers::NONE)]);
+    assert_eq!(app.tabs[0].filter.results.len(), 2, "Enter in the find box searches");
+    app.tabs[0].focus_filter = true;
+    filter_frame(&ctx, &mut app, vec![]);
+    filter_frame(&ctx, &mut app, vec![]);
+    let find = focused(&ctx);
+    let replace = tab(&ctx, &mut app, Modifiers::NONE);
+    assert_ne!(replace, find);
+    filter_frame(&ctx, &mut app, vec![egui::Event::Text("XY".into())]);
+    assert_eq!(app.tabs[0].replace_text, "XY");
+    let order = (0..4).map(|_| tab(&ctx, &mut app, Modifiers::NONE)).collect::<Vec<_>>();
+    assert_eq!(tab(&ctx, &mut app, Modifiers::NONE), find, "Tab wraps around after six controls");
+    assert!(order.iter().chain([&find, &replace]).collect::<std::collections::HashSet<_>>().len() == 6);
+    assert_eq!(tab(&ctx, &mut app, Modifiers::SHIFT), *order.last().unwrap());
+    for expected in order.iter().rev().skip(1).chain([&replace, &find]) {
+        assert_eq!(tab(&ctx, &mut app, Modifiers::SHIFT), *expected);
+    }
+
+    app.tabs[0].focus_filter = true;
+    filter_frame(&ctx, &mut app, vec![]);
+    filter_frame(&ctx, &mut app, vec![]);
+    tab(&ctx, &mut app, Modifiers::NONE);
+    filter_frame(&ctx, &mut app, vec![key_event(Key::Enter, Modifiers::NONE)]);
+    assert_eq!(app.tabs[0].text, "XYc\nXYd", "Enter in the replace box replaces");
+}
+
+#[test]
 fn find_controls_have_equal_width_and_expected_row_spacing() {
     for (size, scale, light) in [(14.0, 1.0, false), (14.0, 1.25, true), (24.0, 2.0, false)] {
         let ctx = egui::Context::default();
@@ -4352,7 +4586,7 @@ fn find_controls_have_equal_width_and_expected_row_spacing() {
         let search = control_rect("Search");
         let replace = control_rect("Replace all");
         let options = control_rect("Options");
-        let color = control_rect(if light { "Light Purple" } else { "Dark Purple" });
+        let color = control_rect("Yellow");
         let tolerance = 0.25;
         for control in [replace, options, color] {
             assert!((search.width() - control.width()).abs() <= tolerance,
@@ -5196,7 +5430,7 @@ fn special_chars_replace_line_boundaries_including_empty_lines() {
 }
 
 #[test]
-fn special_chars_show_zero_width_matches_without_line_background() {
+fn special_chars_zero_width_matches_draw_no_marker_or_line_background() {
     for wrap in [false, true] {
         let ctx = egui::Context::default();
         let mut app = test_app();
@@ -5213,7 +5447,7 @@ fn special_chars_show_zero_width_matches_without_line_background() {
                 if stroke.color == Color32::WHITE && points[0].x == points[1].x
                     && points[1].y - points[0].y > 5.0
         )).count();
-        assert_eq!(marks, 3, "wrap={wrap}");
+        assert_eq!(marks, 0, "wrap={wrap}");
     }
 }
 
@@ -5508,7 +5742,7 @@ fn virtual_status_uses_logical_columns_and_keeps_caret_when_scrolling() {
         for _ in 0..120 {
             frame(&ctx, &mut app, vec![key_event(Key::ArrowRight, Modifiers::NONE)], false);
         }
-        find_label(&status_frame(&ctx, &mut app), "Lines: 1001    Ln: 1    Col: 121");
+        find_label(&status_frame(&ctx, &mut app), "Lines: 1,001    Ln: 1    Col: 121");
         frame(&ctx, &mut app, vec![
             egui::Event::PointerMoved(egui::pos2(300.0, 200.0)),
             egui::Event::MouseWheel {
@@ -5522,7 +5756,7 @@ fn virtual_status_uses_logical_columns_and_keeps_caret_when_scrolling() {
         for _ in 0..5 { frame(&ctx, &mut app, vec![], false); }
         let first = app.tabs[0].preview.anchor + 1;
         assert!(first > 1, "wrap={wrap}");
-        find_label(&status_frame(&ctx, &mut app), "Lines: 1001    Ln: 1    Col: 121");
+        find_label(&status_frame(&ctx, &mut app), "Lines: 1,001    Ln: 1    Col: 121");
     }
 }
 
@@ -5569,7 +5803,7 @@ fn highlight_color_selector_changes_current_matches() {
     app.tabs[0].filter_text = "abc".into();
     app.apply_search();
     let output = filter_frame(&ctx, &mut app, vec![]);
-    let pos = find_label(&output, "Dark Green");
+    let pos = find_label(&output, "Green");
     assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == HighlightColor::DarkGreen.color() && r.rect.contains(pos))));
     let button = |pos, pressed| egui::Event::PointerButton {
         pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
@@ -5580,13 +5814,13 @@ fn highlight_color_selector_changes_current_matches() {
     for color in HighlightColor::ALL {
         find_label(&output, color.name());
     }
-    let pos = find_label(&output, "Dark Blue");
+    let pos = find_label(&output, "Blue");
     filter_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(pos), button(pos, true)]);
     filter_frame(&ctx, &mut app, vec![button(pos, false)]);
     assert_eq!(app.tabs[0].highlight_color, HighlightColor::DarkBlue);
     assert_eq!(app.tabs[0].search_highlights.lines.len(), 4);
     let output = filter_frame(&ctx, &mut app, vec![]);
-    let pos = find_label(&output, "Dark Blue");
+    let pos = find_label(&output, "Blue");
     assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == HighlightColor::DarkBlue.color() && r.rect.contains(pos))));
     filter_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(pos), button(pos, true)]);
     filter_frame(&ctx, &mut app, vec![button(pos, false)]);
@@ -6756,6 +6990,10 @@ fn goto_line_shortcut_validation_cancel_and_tab_state() {
     goto_frame(&ctx, &mut app, vec![enter]);
     assert!(!app.tabs[0].goto_open);
     assert_eq!(app.tabs[0].goto_line, Some(1));
+    goto_frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.tabs[0].text, "first\n", "Enter in Go to line must not edit the document");
+    let tab = &mut app.tabs[0];
+    assert_eq!(tab.preview.selection.caret_position(&mut tab.text), Some((2, 1)));
     app.new_tab(None, "other".into(), false, 0);
     assert_eq!(app.tabs[1].goto_line, None);
     app.open_browser();
@@ -7185,7 +7423,7 @@ fn close_shortcut_discards_active_tab_and_preserves_a_blank_last_tab() {
 
     app.browser = Some(Browser {
         mode: BrowserMode::Open, dir: PathBuf::new(), entries: Vec::new(),
-        name: String::new(), error: None, focus_name: false,
+        name: String::new(), error: None, focus_name: false, path_input: String::new(), path_synced: Default::default(), file_target: None, open_on_probe: false,
         ..Browser::new(BrowserMode::Open, PathBuf::new(), String::new())
     });
     let id = app.tabs[0].id;
@@ -7234,7 +7472,7 @@ fn tab_shortcuts_preserve_plain_tab_and_handle_browser_and_single_tab() {
     app.active = 0;
     app.browser = Some(Browser {
         mode: BrowserMode::Open, dir: PathBuf::new(), entries: Vec::new(),
-        name: String::new(), error: None, focus_name: false,
+        name: String::new(), error: None, focus_name: false, path_input: String::new(), path_synced: Default::default(), file_target: None, open_on_probe: false,
         ..Browser::new(BrowserMode::Open, PathBuf::new(), String::new())
     });
     tab_shortcut_frame(&ctx, &mut app, vec![key_event(Key::Tab, Modifiers::CTRL | Modifiers::SHIFT)]);
@@ -7401,7 +7639,7 @@ fn auto_update_menu_supports_keyboard_mnemonic() {
 
 #[cfg(windows)]
 #[test]
-fn update_prompt_is_right_aligned_and_cancel_dismisses_it() {
+fn update_prompt_is_right_aligned_without_a_cancel_button() {
     let ctx = egui::Context::default();
     let mut app = test_app();
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -7413,30 +7651,10 @@ fn update_prompt_is_right_aligned_and_cancel_dismisses_it() {
     let output = browser_frame(&ctx, &mut app, vec![]);
     let label = find_label(&output, "Update available");
     let install = find_label(&output, "Install");
-    let cancel = find_label(&output, "Cancel");
-    assert!(label.x < install.x && install.x < cancel.x && cancel.x > 700.0);
-    browser_click(&ctx, &mut app, cancel);
-    assert!(app.available_update.is_none());
-
-    app.available_update = Some(semver::Version::parse("9.0.0").unwrap());
-    let status_frame = |app: &mut App, events| {
-        let mut output = ctx.run_ui(egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 100.0))),
-            events,
-            ..Default::default()
-        }, |ui| { app.status_ui(ui); });
-        output.textures_delta.clear();
-        output
-    };
-    status_frame(&mut app, vec![]);
-    let output = status_frame(&mut app, vec![]);
-    let cancel = find_label(&output, "Cancel");
-    let click = |pressed| egui::Event::PointerButton {
-        pos: cancel, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
-    };
-    status_frame(&mut app, vec![egui::Event::PointerMoved(cancel), click(true)]);
-    status_frame(&mut app, vec![click(false)]);
-    assert!(app.available_update.is_none());
+    assert!(label.x < install.x && install.x > 700.0);
+    assert!(!output.shapes.iter().any(|shape| matches!(
+        &shape.shape, egui::Shape::Text(text) if text.galley.job.text == "Cancel"
+    )));
 }
 
 #[cfg(windows)]
@@ -7472,7 +7690,7 @@ fn up_to_date_notice_follows_a_user_requested_check_and_expires() {
 
 #[cfg(windows)]
 #[test]
-fn update_install_starts_download_and_can_be_cancelled() {
+fn update_install_starts_download_and_ignores_repeat_clicks() {
     let ctx = egui::Context::default();
     let mut app = test_app();
     app.available_update = Some(semver::Version::parse(env!("RUSTED_VERSION")).unwrap());
@@ -7491,11 +7709,9 @@ fn update_install_starts_download_and_can_be_cancelled() {
         }
         None => panic!("the active download was replaced"),
     }
-    let output = browser_click(&ctx, &mut app, find_label(&output, "Cancel"));
-    assert!(app.available_update.is_none());
-    assert!(app.update_download.is_none());
+    assert!(app.available_update.is_some());
     assert!(!output.shapes.iter().any(|shape| matches!(
-        &shape.shape, egui::Shape::Text(text) if text.galley.job.text == "Update available"
+        &shape.shape, egui::Shape::Text(text) if text.galley.job.text == "Cancel"
     )));
 }
 
@@ -8374,7 +8590,7 @@ fn json_toolbar_handles_invalid_json_and_disables_during_tail_or_browser() {
     app.tabs[0].tail = false;
     app.browser = Some(Browser {
         mode: BrowserMode::Open, dir: PathBuf::new(), entries: Vec::new(),
-        name: String::new(), error: None, focus_name: false,
+        name: String::new(), error: None, focus_name: false, path_input: String::new(), path_synced: Default::default(), file_target: None, open_on_probe: false,
         ..Browser::new(BrowserMode::Open, PathBuf::new(), String::new())
     });
     let output = toolbar_frame(&ctx, &mut app, vec![]);
@@ -8491,7 +8707,7 @@ fn virtual_json_format_handles_noop_invalid_and_disabled_states() {
         app.tabs[0].tail = false;
         app.browser = Some(Browser {
             mode: BrowserMode::Open, dir: PathBuf::new(), entries: Vec::new(),
-            name: String::new(), error: None, focus_name: false,
+            name: String::new(), error: None, focus_name: false, path_input: String::new(), path_synced: Default::default(), file_target: None, open_on_probe: false,
             ..Browser::new(BrowserMode::Open, PathBuf::new(), String::new())
         });
         let output = toolbar_frame(&ctx, &mut app, vec![]);
@@ -8581,7 +8797,7 @@ fn find_toolbar_toggles_active_tab_filter() {
         entries: Vec::new(),
         name: String::new(),
         error: None,
-        focus_name: false,
+        focus_name: false, path_input: String::new(), path_synced: Default::default(), file_target: None, open_on_probe: false,
         ..Browser::new(BrowserMode::Open, PathBuf::new(), String::new())
     });
     let output = toolbar_frame(&ctx, &mut app, vec![]);
@@ -8665,7 +8881,7 @@ fn view_shortcuts_respect_browser_and_failed_tail_reload() {
         entries: Vec::new(),
         name: String::new(),
         error: None,
-        focus_name: false,
+        focus_name: false, path_input: String::new(), path_synced: Default::default(), file_target: None, open_on_probe: false,
         ..Browser::new(BrowserMode::Open, PathBuf::new(), String::new())
     });
     for key in [Key::D, Key::E, Key::T] {

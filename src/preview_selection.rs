@@ -532,6 +532,86 @@ fn copy_selection(ui: &egui::Ui, doc: &mut DocumentText, selection: &Selection, 
     }
 }
 
+fn rect_clipboard_id() -> egui::Id {
+    egui::Id::unique("rectangular_clipboard")
+}
+
+// The system clipboard only holds plain text, so the text of the last rectangular copy is remembered
+// to recognise a later paste of that block.
+fn copy_text(ui: &egui::Ui, text: String, rectangular: bool) {
+    ui.ctx().data_mut(|data| data.insert_temp(rect_clipboard_id(), rectangular.then(|| text.clone())));
+    ui.ctx().copy_text(text);
+}
+
+fn is_rect_clipboard(ui: &egui::Ui, text: &str) -> bool {
+    ui.ctx().data(|data| data.get_temp::<Option<String>>(rect_clipboard_id())).flatten().as_deref() == Some(text)
+}
+
+// Inserts each line of a rectangular block at the caret column of successive lines, padding short lines
+// with spaces and appending lines at the end of the document when it runs out.
+fn paste_block(tab: &mut Tab, state: &mut PreviewSelection, before: Selection, head: Point, text: &str) -> Result<(), String> {
+    let pieces = text.split('\n').collect::<Vec<_>>();
+    let head_range = tab.text.line_range(head.line).expect("caret line exists");
+    let start = head_range.start + head.byte;
+    let column = tab.text[head_range.start..start].chars().count();
+    let last_line = tab.text.line_count() - 1;
+    let existing = pieces.len().min(last_line - head.line + 1);
+    let end = tab.text.line_range(head.line + existing - 1).expect("target line exists").end;
+    let mut inserted = String::new();
+    let mut previous = start;
+    let mut caret = start;
+    for (index, piece) in pieces.iter().take(existing).enumerate() {
+        let line = head.line + index;
+        let range = tab.text.line_range(line).expect("target line exists");
+        let (visible, truncated) = tab.text.preview_lines_from(line)
+            .expect("target line exists").next().expect("target line exists");
+        let visible_len = visible.len();
+        let line_text = &tab.text[range.clone()];
+        let (at, padding) = match line_text.char_indices().nth(column) {
+            Some((byte, _)) => (range.start + byte, 0),
+            None => (range.end, column - line_text.chars().count()),
+        };
+        if truncated && !piece.is_empty() && (padding > 0 || at - range.start >= visible_len) {
+            return Err("Cannot edit beyond the visible long-line preview.".to_owned());
+        }
+        inserted.push_str(&tab.text[previous..at]);
+        if !piece.is_empty() {
+            inserted.extend(std::iter::repeat_n(' ', padding));
+            inserted.push_str(piece);
+        }
+        caret = start + inserted.len();
+        previous = at;
+    }
+    inserted.push_str(&tab.text[previous..end]);
+    for piece in &pieces[existing..] {
+        inserted.push('\n');
+        if !piece.is_empty() {
+            inserted.extend(std::iter::repeat_n(' ', column));
+            inserted.push_str(piece);
+        }
+        caret = start + inserted.len();
+    }
+    let removed = tab.text[start..end].to_owned();
+    let changed = inserted != removed;
+    let mut record = EditRecord {
+        start, start_line: head.line, removed, inserted, before,
+        after: Selection::Carets { points: Vec::new(), primary: 0 },
+    };
+    if changed {
+        apply_record(tab, state, &record, true).map_err(str::to_owned)?;
+    }
+    let (line, byte) = tab.text.line_at_byte(caret).expect("pasted caret is a valid boundary");
+    let point = Point { line, byte, next_row: true };
+    record.after = Selection::Linear { anchor: point, head: point };
+    state.selection = Some(record.after.clone());
+    state.scroll_to_cursor = true;
+    if changed {
+        state.undo.push(record);
+        state.redo.clear();
+    }
+    Ok(())
+}
+
 fn ordered(anchor: Point, head: Point) -> (Point, Point) {
     if (anchor.line, anchor.byte) <= (head.line, head.byte) { (anchor, head) } else { (head, anchor) }
 }
@@ -702,7 +782,7 @@ fn apply_column_edit(
         let highlights = PreviewHighlights::new(
             &tab.search_highlights, tab.text.revision(), tab.highlight, tab.highlight_color, light,
         );
-        ui.ctx().copy_text(copy_selection(ui, &mut tab.text, &selection, font, width, hidden, &highlights));
+        copy_text(ui, copy_selection(ui, &mut tab.text, &selection, font, width, hidden, &highlights), true);
     }
     let Some(first) = targets.first() else { return Ok(false) };
     let start = first.range.start;
@@ -852,7 +932,8 @@ pub(crate) fn apply_edits(
                         let highlights = PreviewHighlights::new(
                             &tab.search_highlights, tab.text.revision(), tab.highlight, tab.highlight_color, light,
                         );
-                        ui.ctx().copy_text(copy_selection(ui, &mut tab.text, selection, font, width, hidden, &highlights));
+                        let text = copy_selection(ui, &mut tab.text, selection, font, width, hidden, &highlights);
+                        copy_text(ui, text, matches!(selection, Selection::Rectangular { .. }));
                     }
                 }
             }
@@ -929,6 +1010,17 @@ pub(crate) fn apply_edits(
                 };
                 let (mut first, mut last) = ordered(anchor, head);
                 let selected = (first.line, first.byte) != (last.line, last.byte);
+                if !selected {
+                    if let InputAction::Paste(text) = &action {
+                        if text.contains('\n') && is_rect_clipboard(ui, text) {
+                            match paste_block(tab, &mut state, selection, head, text) {
+                                Ok(()) => follow_cursor = true,
+                                Err(error) => *message = Some(error),
+                            }
+                            continue;
+                        }
+                    }
+                }
                 if !selected && backspace_word && head.byte == 0 && head.line > 0
                     && tab.text.preview_lines_from(head.line - 1)
                         .expect("previous line exists").next().expect("previous line exists").1
@@ -1005,7 +1097,7 @@ pub(crate) fn apply_edits(
                 if start == end && inserted.is_empty() { continue; }
                 let removed = tab.text[start..end].to_owned();
                 if cut {
-                    ui.ctx().copy_text(removed.clone());
+                    copy_text(ui, removed.clone(), false);
                 }
                 let added_lines = inserted.bytes().filter(|byte| *byte == b'\n').count();
                 let after = Point {
@@ -1156,7 +1248,8 @@ pub(crate) fn show(
     });
     if (copy || std::mem::take(&mut state.copy_requested)) && state.has_selection() {
         let selection = state.selection.as_ref().expect("selection exists");
-        ui.ctx().copy_text(copy_selection(ui, doc, selection, font, width, hidden, highlights));
+        let text = copy_selection(ui, doc, selection, font, width, hidden, highlights);
+        copy_text(ui, text, matches!(selection, Selection::Rectangular { .. }));
     }
     let mut actions = Vec::new();
     if let Some(action) = state.pending.take() {
@@ -1164,7 +1257,8 @@ pub(crate) fn show(
             EditAction::Copy => {
                 if let Some(selection) = &state.selection {
                     if state.has_selection() {
-                        ui.ctx().copy_text(copy_selection(ui, doc, selection, font, width, hidden, highlights));
+                        let text = copy_selection(ui, doc, selection, font, width, hidden, highlights);
+                        copy_text(ui, text, matches!(selection, Selection::Rectangular { .. }));
                     }
                 }
             }

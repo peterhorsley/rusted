@@ -19,22 +19,11 @@ impl HighlightColor {
 
     pub(crate) fn name(self) -> &'static str {
         match self {
-            Self::DarkGray => "Dark Gray",
-            Self::DarkRed => "Dark Red",
-            Self::DarkGreen => "Dark Green",
-            Self::DarkBlue => "Dark Blue",
-            Self::DarkPurple => "Dark Purple",
-        }
-    }
-
-    pub(crate) fn label(self, light: bool) -> &'static str {
-        match (self, light) {
-            (Self::DarkGray, true) => "White",
-            (Self::DarkRed, true) => "Light Red",
-            (Self::DarkGreen, true) => "Light Green",
-            (Self::DarkBlue, true) => "Light Blue",
-            (Self::DarkPurple, true) => "Light Purple",
-            _ => self.name(),
+            Self::DarkGray => "None",
+            Self::DarkRed => "Red",
+            Self::DarkGreen => "Green",
+            Self::DarkBlue => "Blue",
+            Self::DarkPurple => "Yellow",
         }
     }
 
@@ -44,7 +33,7 @@ impl HighlightColor {
             (Self::DarkRed, true) => Color32::from_rgb(255, 205, 205),
             (Self::DarkGreen, true) => Color32::from_rgb(200, 240, 205),
             (Self::DarkBlue, true) => Color32::from_rgb(200, 220, 255),
-            (Self::DarkPurple, true) => Color32::from_rgb(232, 210, 245),
+            (Self::DarkPurple, true) => Color32::from_rgb(255, 255, 131),
             _ => self.color(),
         }
     }
@@ -52,10 +41,10 @@ impl HighlightColor {
     pub(crate) fn color(self) -> Color32 {
         match self {
             Self::DarkGray => Color32::from_rgb(27, 27, 27),
-            Self::DarkRed => Color32::from_rgb(85, 30, 30),
-            Self::DarkGreen => Color32::from_rgb(25, 70, 40),
-            Self::DarkBlue => Color32::from_rgb(25, 45, 80),
-            Self::DarkPurple => Color32::from_rgb(65, 35, 75),
+            Self::DarkRed => Color32::from_rgb(196,22,0),
+            Self::DarkGreen => Color32::from_rgb(0, 165, 33),
+            Self::DarkBlue => Color32::from_rgb(0, 125, 255),
+            Self::DarkPurple => Color32::from_rgb(107, 107, 0),
         }
     }
 }
@@ -306,13 +295,6 @@ impl<'a> PreviewHighlights<'a> {
                         );
                     }
                 }
-            }
-            for range in matches.iter().filter(|range| range.is_empty() && range.start <= line.text_len) {
-                let text = &line.galley.job.text;
-                let index = text[..range.start].chars().count();
-                let cursor = egui::text::CCursor { index: index.into(), prefer_next_row: false };
-                let rect = line.galley.pos_from_cursor(cursor).translate(line.pos.to_vec2());
-                painter.line_segment([rect.left_top(), rect.left_bottom()], egui::Stroke::new(1.0, search_colors(self.light).1));
             }
         }
     }

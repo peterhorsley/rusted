@@ -191,6 +191,39 @@ fn tab_file_metadata(path: &std::path::Path) -> String {
     }
 }
 
+pub(crate) fn join_save_path(dir: &str, name: &str) -> String {
+    if dir.is_empty() || dir.ends_with(std::path::is_separator) {
+        format!("{dir}{name}")
+    } else {
+        format!("{dir}{}{name}", std::path::MAIN_SEPARATOR)
+    }
+}
+
+// Splits the edited path at its last separator; without one the text is only a name in the current directory.
+pub(crate) fn split_save_path(text: &str, current_dir: &str) -> (String, String) {
+    let Some(index) = text.rfind(std::path::is_separator) else {
+        return (current_dir.to_owned(), text.to_owned());
+    };
+    let root = index == 0 || text[..index].ends_with(':');
+    let dir = if root { &text[..=index] } else { &text[..index] };
+    (dir.to_owned(), text[index + 1..].to_owned())
+}
+
+// Routes Tab / Shift+Tab between the find bar controls in a fixed order instead of layout order.
+fn apply_tab_order(ui: &egui::Ui, order: &[Option<(egui::Id, bool)>]) {
+    let order = order.iter().flatten().copied().collect::<Vec<_>>();
+    let Some(index) = order.iter().position(|(id, _)| ui.memory(|memory| memory.has_focus(*id))) else { return };
+    let (id, text_edit) = order[index];
+    ui.memory_mut(|memory| memory.set_focus_lock_filter(id, egui::EventFilter {
+        tab: true, horizontal_arrows: text_edit, vertical_arrows: text_edit, ..Default::default()
+    }));
+    let backward = ui.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, Key::Tab));
+    if backward || ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Tab)) {
+        let next = if backward { (index + order.len() - 1) % order.len() } else { (index + 1) % order.len() };
+        ui.memory_mut(|memory| memory.request_focus(order[next].0));
+    }
+}
+
 impl App {
     pub(crate) fn goto_ui(&mut self, ui: &mut egui::Ui) {
         let tab = &mut self.tabs[self.active];
@@ -203,7 +236,7 @@ impl App {
             if std::mem::take(&mut tab.focus_goto) {
                 response.request_focus();
             }
-            go |= ui.is_enabled() && response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            go |= ui.is_enabled() && response.lost_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
             go |= ui.button("Go").clicked();
             cancel |= ui.button("Cancel").clicked();
         });
@@ -232,6 +265,7 @@ impl App {
         let results_width = ui.available_width().min(ui.clip_rect().width()).max(0.0);
         let mut search = false;
         let mut replace = None;
+        let mut tab_order = [None; 6];
         let history = &self.filter_history;
         let replace_history = &self.replace_history;
         let tab = &mut self.tabs[self.active];
@@ -243,7 +277,7 @@ impl App {
         });
         let control_text_width = ui.fonts_mut(|fonts| {
             ["Search", "Replace all", "Options"].into_iter()
-                .chain(HighlightColor::ALL.into_iter().flat_map(|color| [color.label(false), color.label(true)]))
+                .chain(HighlightColor::ALL.into_iter().flat_map(|color| [color.name()]))
                 .map(|label| fonts.layout_no_wrap(label.to_owned(), label_font.clone(), Color32::WHITE).size().x)
                 .fold(0.0_f32, f32::max)
         });
@@ -257,6 +291,7 @@ impl App {
         ui.horizontal(|ui| {
             let (_, label_rect) = ui.allocate_space(egui::vec2(label_width, 0.0));
             let r = ui.add(TextEdit::singleline(&mut tab.filter_text).desired_width(320.0));
+            tab_order[0] = Some((r.id, true));
             let label_rect = egui::Rect::from_min_max(
                 egui::pos2(label_rect.left(), r.rect.top()),
                 egui::pos2(label_rect.right(), r.rect.bottom()),
@@ -273,10 +308,12 @@ impl App {
                 tab.filter_text = entry;
                 search = true;
             }
-            if ui.add(egui::Button::new("Search").min_size(egui::vec2(control_width, 0.0))).clicked() {
+            let search_button = ui.add(egui::Button::new("Search").min_size(egui::vec2(control_width, 0.0)));
+            tab_order[2] = Some((search_button.id, false));
+            if search_button.clicked() {
                 search = true;
             }
-            egui::ComboBox::from_id_salt(("search_options", tab.id))
+            let options = egui::ComboBox::from_id_salt(("search_options", tab.id))
                 .width(control_width)
                 .selected_text("Options")
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -291,7 +328,8 @@ impl App {
                         search = true;
                     }
                 });
-            ui.scope(|ui| {
+            tab_order[4] = Some((options.response.id, false));
+            let highlight_id = ui.scope(|ui| {
                 let light = self.light_theme;
                 let text_color = if light { Color32::from_gray(30) } else { Color32::WHITE };
                 let selected = tab.highlight_color.themed(light);
@@ -302,24 +340,31 @@ impl App {
                 }
                 egui::ComboBox::from_id_salt(("highlight_color", tab.id))
                     .width(control_width)
-                    .selected_text(RichText::new(tab.highlight_color.label(light)).color(text_color))
+                    .selected_text(RichText::new(tab.highlight_color.name()).color(text_color))
                     .show_ui(ui, |ui| {
                         for color in HighlightColor::ALL {
                             egui::Frame::NONE.fill(color.themed(light)).show(ui, |ui| {
                                 ui.set_min_width(105.0);
                                 ui.visuals_mut().selection.bg_fill = color.themed(light);
-                                if ui.selectable_label(tab.highlight_color == color, RichText::new(color.label(light)).color(text_color)).clicked() {
+                                if ui.selectable_label(tab.highlight_color == color, RichText::new(color.name()).color(text_color)).clicked() {
                                     tab.highlight_color = color;
                                     ui.close();
                                 }
                             });
                         }
-                    });
-            });
+                    })
+            }).inner.response.id;
+            tab_order[5] = Some((highlight_id, false));
         });
         ui.horizontal(|ui| {
             let (_, label_rect) = ui.allocate_space(egui::vec2(label_width, 0.0));
             let r = ui.add(TextEdit::singleline(&mut tab.replace_text).desired_width(320.0));
+            tab_order[1] = Some((r.id, true));
+            if ui.is_enabled() && r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
+                && !tab.tail && tab.file_ready()
+            {
+                replace = Some(false);
+            }
             let label_rect = egui::Rect::from_min_max(
                 egui::pos2(label_rect.left(), r.rect.top()),
                 egui::pos2(label_rect.right(), r.rect.bottom()),
@@ -330,10 +375,14 @@ impl App {
                 tab.replace_text = entry;
             }
             let response = ui.add_enabled(!tab.tail && tab.file_ready(), egui::Button::new("Replace all").min_size(egui::vec2(control_width, 0.0)));
+            if response.enabled() {
+                tab_order[3] = Some((response.id, false));
+            }
             if response.clicked() {
                 replace = Some(response.clicked_by(egui::PointerButton::Primary));
             }
         });
+        apply_tab_order(ui, &tab_order);
         ui.spacing_mut().item_spacing.y = row_spacing;
         if search {
             self.apply_search();
@@ -945,76 +994,15 @@ impl App {
                     creating: None,
                 });
             }
-            if ui.button("Cancel").clicked() {
-                cancel = true;
-            }
         });
 
-        if ui.is_enabled() && ui.memory(|memory| memory.has_focus(table_id))
+        if b.mode == BrowserMode::Open && ui.is_enabled() && ui.memory(|memory| memory.has_focus(table_id))
             && ui.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, Key::Tab))
         {
             ui.memory_mut(|memory| {
                 memory.move_focus(egui::FocusDirection::None);
                 memory.request_focus(path_id);
             });
-        }
-
-        ui.horizontal(|ui| {
-            ui.label("Path:");
-            if ui.is_enabled() && b.focus_path > 0 {
-                ui.memory_mut(|memory| memory.request_focus(path_id));
-                let mut state = egui::text_edit::TextEditState::load(ui.ctx(), path_id).unwrap_or_default();
-                state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                    egui::text::CCursor::new(0),
-                    egui::text::CCursor::new(b.dir_input.chars().count()),
-                )));
-                state.store(ui.ctx(), path_id);
-                b.focus_path -= 1;
-                if b.focus_path > 0 {
-                    ui.ctx().request_repaint();
-                }
-            }
-            if ui.is_enabled() && ui.memory(|memory| memory.has_focus(path_id) || memory.had_focus_last_frame(path_id)) {
-                ui.input_mut(|input| {
-                    focus_table = input.consume_key(egui::Modifiers::NONE, Key::Tab);
-                    if !focus_table {
-                        path_enter = input.consume_key(egui::Modifiers::NONE, Key::Enter);
-                    }
-                });
-                if focus_table || path_enter {
-                    ui.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
-                }
-            }
-            let output = TextEdit::singleline(&mut b.dir_input)
-                .id(path_id)
-                .lock_focus(true)
-                .desired_width(ui.available_width())
-                .show(ui);
-            if output.response.has_focus() && ui.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, Key::Tab)) {
-                ui.memory_mut(|memory| memory.move_focus(egui::FocusDirection::Previous));
-            }
-            path_changed = output.response.changed();
-            if path_changed {
-                b.focus_path = 0;
-            }
-        });
-
-        if path_changed && !b.dir_input.is_empty() {
-            let new_path = PathBuf::from(&b.dir_input);
-            if b.mode == BrowserMode::SaveAs {
-                b.path_changed();
-                ui.ctx().request_repaint_after(Duration::from_millis(250));
-            } else if new_path.is_dir() {
-                b.go(new_path);
-            }
-        }
-        if path_enter {
-            let path = PathBuf::from(&b.dir_input);
-            if b.mode == BrowserMode::Open && path.is_file() {
-                open_file = Some(path);
-            } else {
-                focus_table = true;
-            }
         }
 
         if ui.is_enabled() && ui.memory(|memory| memory.has_focus(table_id)) {
@@ -1072,34 +1060,6 @@ impl App {
             b.typeahead.clear();
             b.typeahead_time = None;
         }
-        if focus_table {
-            b.selected_entry = (!b.entries.is_empty() || b.listing.is_some()).then_some(0);
-            b.scroll_to_entry = true;
-            b.focus_path = 0;
-            ui.memory_mut(|memory| {
-                memory.move_focus(egui::FocusDirection::None);
-                memory.request_focus(table_id);
-            });
-        }
-
-        if b.mode == BrowserMode::SaveAs {
-            ui.horizontal(|ui| {
-                ui.label("Name:");
-                let r = ui.add(TextEdit::singleline(&mut b.name).desired_width(300.0));
-                if ui.is_enabled() && b.focus_name {
-                    r.request_focus();
-                    b.focus_name = false;
-                }
-                let enter = ui.is_enabled() && r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                let directory = Path::new(&b.dir_input);
-                let valid_dir = !b.dir_input.is_empty() && directory == b.dir && b.dir_valid;
-                let save = ui.add_enabled(valid_dir, egui::Button::new("Save")).clicked();
-                if valid_dir && (save || enter) && !b.name.trim().is_empty() {
-                    open_file = Some(directory.join(b.name.trim()));
-                }
-            });
-        }
-
         if let Some(e) = &b.error {
             ui.colored_label(Color32::LIGHT_RED, e);
         }
@@ -1155,7 +1115,8 @@ impl App {
                 ui.ctx().request_repaint();
             }
         }
-        let scroll = egui::ScrollArea::vertical().id_salt("browser_entries").auto_shrink([false, false]).show_rows(
+        let table_height = (ui.available_height() - ui.spacing().interact_size.y - ui.spacing().item_spacing.y).max(0.0);
+        let scroll = egui::ScrollArea::vertical().id_salt("browser_entries").max_height(table_height).auto_shrink([false, false]).show_rows(
             ui,
             row_h,
             b.entries.len(),
@@ -1199,6 +1160,157 @@ impl App {
             ui.memory_mut(|memory| memory.request_focus(table_id));
         }
 
+        if b.mode == BrowserMode::Open {
+            let mut open = false;
+            let path_matches_file = |b: &Browser| b.file_target.as_deref() == Some(Path::new(&b.dir_input));
+            let can_open = path_matches_file(&b) || b.selected_entry.is_some();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+                open = ui.add_enabled(can_open, egui::Button::new("Open")).clicked();
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.label("Path:");
+                    if ui.is_enabled() && b.focus_path > 0 {
+                        ui.memory_mut(|memory| memory.request_focus(path_id));
+                        let mut state = egui::text_edit::TextEditState::load(ui.ctx(), path_id).unwrap_or_default();
+                        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                            egui::text::CCursor::new(0),
+                            egui::text::CCursor::new(b.dir_input.chars().count()),
+                        )));
+                        state.store(ui.ctx(), path_id);
+                        b.focus_path -= 1;
+                        if b.focus_path > 0 {
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                    if ui.is_enabled() && ui.memory(|memory| memory.has_focus(path_id) || memory.had_focus_last_frame(path_id)) {
+                        ui.input_mut(|input| {
+                            focus_table = input.consume_key(egui::Modifiers::NONE, Key::Tab);
+                            if !focus_table {
+                                path_enter = input.consume_key(egui::Modifiers::NONE, Key::Enter);
+                            }
+                        });
+                        if focus_table || path_enter {
+                            ui.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+                        }
+                    }
+                    let output = TextEdit::singleline(&mut b.dir_input)
+                        .id(path_id)
+                        .lock_focus(true)
+                        .desired_width(ui.available_width())
+                        .show(ui);
+                    if output.response.has_focus() && ui.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, Key::Tab)) {
+                        ui.memory_mut(|memory| memory.move_focus(egui::FocusDirection::Previous));
+                    }
+                    path_changed = output.response.changed();
+                    if path_changed {
+                        b.focus_path = 0;
+                    }
+                });
+            });
+            if path_changed {
+                b.open_on_probe = false;
+                if !b.dir_input.is_empty() {
+                    b.path_changed();
+                    ui.ctx().request_repaint_after(Duration::from_millis(250));
+                }
+            }
+            if path_enter {
+                let path = PathBuf::from(&b.dir_input);
+                if path_matches_file(&b) {
+                    open_file = Some(path);
+                } else {
+                    if !path.as_os_str().is_empty() && path != b.dir {
+                        b.open_on_probe = true;
+                        if b.probe.as_ref().is_none_or(|probe| probe.0 != path) {
+                            b.probe_due = Some(std::time::Instant::now());
+                        }
+                    }
+                    focus_table = true;
+                }
+            } else if open {
+                if path_matches_file(&b) {
+                    open_file = Some(PathBuf::from(&b.dir_input));
+                } else {
+                    activate = b.selected_entry;
+                }
+            }
+            if b.open_on_probe && path_matches_file(&b) {
+                b.open_on_probe = false;
+                open_file = Some(PathBuf::from(&b.dir_input));
+            }
+            if focus_table {
+                b.selected_entry = (!b.entries.is_empty() || b.listing.is_some()).then_some(0);
+                b.scroll_to_entry = true;
+                b.focus_path = 0;
+                ui.memory_mut(|memory| {
+                    memory.move_focus(egui::FocusDirection::None);
+                    memory.request_focus(table_id);
+                });
+            }
+        }
+
+        if b.mode == BrowserMode::SaveAs {
+            let synced = (b.dir_input.clone(), b.name.clone());
+            if b.path_synced != synced {
+                b.path_input = join_save_path(&synced.0, &synced.1);
+                b.path_synced = synced;
+            }
+            let valid_dir = !b.dir_input.is_empty() && Path::new(&b.dir_input) == b.dir && b.dir_valid;
+            let mut save = false;
+            let mut enter = false;
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+                save = ui.add_enabled(valid_dir, egui::Button::new("Save")).clicked();
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.label("Path:");
+                    let end = b.path_input.chars().count();
+                    let select = if ui.is_enabled() && b.focus_path > 0 {
+                        b.focus_path -= 1;
+                        if b.focus_path > 0 {
+                            ui.ctx().request_repaint();
+                        }
+                        Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(end)))
+                    } else if ui.is_enabled() && std::mem::take(&mut b.focus_name) {
+                        Some(egui::text::CCursorRange::one(egui::text::CCursor::new(end)))
+                    } else {
+                        None
+                    };
+                    if let Some(range) = select {
+                        ui.memory_mut(|memory| memory.request_focus(path_id));
+                        let mut state = egui::text_edit::TextEditState::load(ui.ctx(), path_id).unwrap_or_default();
+                        state.cursor.set_char_range(Some(range));
+                        state.store(ui.ctx(), path_id);
+                    }
+                    let output = TextEdit::singleline(&mut b.path_input)
+                        .id(path_id)
+                        .desired_width(ui.available_width())
+                        .show(ui);
+                    enter = ui.is_enabled() && output.response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if output.response.changed() {
+                        b.focus_path = 0;
+                        let (dir, name) = split_save_path(&b.path_input, &b.dir_input);
+                        let dir_changed = dir != b.dir_input;
+                        b.dir_input = dir;
+                        b.name = name;
+                        b.path_synced = (b.dir_input.clone(), b.name.clone());
+                        if dir_changed && !b.dir_input.is_empty() {
+                            b.path_changed();
+                            ui.ctx().request_repaint_after(Duration::from_millis(250));
+                        }
+                    }
+                });
+            });
+            let directory = Path::new(&b.dir_input);
+            let valid_dir = !b.dir_input.is_empty() && directory == b.dir && b.dir_valid;
+            if valid_dir && (save || enter) && !b.name.trim().is_empty() {
+                open_file = Some(directory.join(b.name.trim()));
+            }
+        }
+
         if let Some(entry) = activate.and_then(|index| b.entries.get(index)) {
             if entry.is_dir && entry.name == ".." {
                 b.up();
@@ -1225,7 +1337,7 @@ impl App {
         if let Some(d) = nav {
             b.go(d);
             if keyboard_activate {
-                b.selected_entry = (!b.entries.is_empty()).then_some(0);
+                b.selected_entry = (!b.entries.is_empty() || b.listing.is_some()).then_some(0);
             }
         }
         if b.listing.is_some() {

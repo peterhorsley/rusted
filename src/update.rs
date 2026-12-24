@@ -62,7 +62,8 @@ fn parse_release(body: &[u8], current: &str) -> CheckResult {
     {
         return Err("GitHub response is not a published stable release".into());
     }
-    if version.cmp_precedence(&current) != std::cmp::Ordering::Greater {
+    // A branch build (pre-release or build metadata) of the same version counts as newer than the release.
+    if (version.major, version.minor, version.patch) <= (current.major, current.minor, current.patch) {
         return Ok(None);
     }
     let assets = release.get("assets").and_then(|value| value.as_array())
@@ -97,7 +98,9 @@ mod tests {
         assert_eq!(parse_release(&release("v1.10.0", executable()), "1.9.9").unwrap().unwrap().to_string(), "1.10.0");
         assert!(parse_release(&release("1.2.3", executable()), "1.2.3+42").unwrap().is_none());
         assert!(parse_release(&release("1.2.3", executable()), "1.2.4").unwrap().is_none());
-        assert!(parse_release(&release("1.2.3", executable()), "1.2.3-alpha.1+42").unwrap().is_some());
+        assert!(parse_release(&release("1.2.3", executable()), "1.2.3-alpha.1+42").unwrap().is_none());
+        assert!(parse_release(&release("0.2.5", executable()), "0.2.5-alpha.1+3").unwrap().is_none());
+        assert!(parse_release(&release("1.2.4", executable()), "1.2.3-alpha.1+42").unwrap().is_some());
     }
 
     #[test]
