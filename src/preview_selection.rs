@@ -662,7 +662,7 @@ fn column_targets(
         }).collect(),
         Selection::Rectangular { anchor, head } => {
             let highlights = PreviewHighlights::new(
-                &tab.search_highlights, tab.text.revision(), tab.highlight, tab.highlight_color, light,
+                &tab.search_highlights, tab.text.revision(), tab.highlight_color, light,
             );
             let a = (anchor.point.line, endpoint_row(ui, &mut tab.text, *anchor, font, width, hidden, &highlights));
             let b = (head.point.line, endpoint_row(ui, &mut tab.text, *head, font, width, hidden, &highlights));
@@ -780,7 +780,7 @@ fn apply_column_edit(
     }
     if cut {
         let highlights = PreviewHighlights::new(
-            &tab.search_highlights, tab.text.revision(), tab.highlight, tab.highlight_color, light,
+            &tab.search_highlights, tab.text.revision(), tab.highlight_color, light,
         );
         copy_text(ui, copy_selection(ui, &mut tab.text, &selection, font, width, hidden, &highlights), true);
     }
@@ -930,7 +930,7 @@ pub(crate) fn apply_edits(
                 if let Some(selection) = &state.selection {
                     if state.has_selection() {
                         let highlights = PreviewHighlights::new(
-                            &tab.search_highlights, tab.text.revision(), tab.highlight, tab.highlight_color, light,
+                            &tab.search_highlights, tab.text.revision(), tab.highlight_color, light,
                         );
                         let text = copy_selection(ui, &mut tab.text, selection, font, width, hidden, &highlights);
                         copy_text(ui, text, matches!(selection, Selection::Rectangular { .. }));
@@ -939,7 +939,7 @@ pub(crate) fn apply_edits(
             }
             InputAction::Move { key, modifiers } => {
                 let highlights = PreviewHighlights::new(
-                    &tab.search_highlights, tab.text.revision(), tab.highlight, tab.highlight_color, light,
+                    &tab.search_highlights, tab.text.revision(), tab.highlight_color, light,
                 );
                 if move_selection(ui, &mut tab.text, &mut state, None, font, width, key, modifiers, &highlights).is_some() {
                     state.scroll_to_cursor = true;
@@ -1521,7 +1521,7 @@ mod tests {
         let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
             let start = std::time::Instant::now();
             let search = crate::search::SearchHighlights::default();
-            let highlights = PreviewHighlights::new(&search, doc.revision(), None, crate::search::HighlightColor::default(), false);
+            let highlights = PreviewHighlights::new(&search, doc.revision(), crate::search::HighlightColor::default(), false);
             let copied = copy_selection(ui, &mut doc, &selection, &FontId::monospace(14.0), f32::INFINITY, false, &highlights);
             eprintln!("rectangular copy of {count} lines: {:?}", start.elapsed());
             assert_eq!(copied.lines().count(), count);

@@ -2953,7 +2953,7 @@ fn virtual_preview_highlights_search_matches_and_selected_line() {
             }), "wrap={wrap}, light={light}");
             let selected = line("other İX");
             let selected_color = if light { Color32::from_rgb(0, 38, 255) } else { Color32::from_rgb(0, 255, 255) };
-            assert!(selected.galley.job.sections.iter().all(|section| section.format.color == selected_color));
+            assert!(selected.galley.job.sections.iter().all(|section| section.format.color != selected_color));
             let background = HighlightColor::DarkRed.themed(light);
             assert!(output.shapes.iter().any(|shape| matches!(
                 &shape.shape, egui::Shape::Rect(rect) if rect.fill == background
@@ -2964,6 +2964,11 @@ fn virtual_preview_highlights_search_matches_and_selected_line() {
             assert!(!output.shapes.iter().any(|shape| matches!(
                 &shape.shape, egui::Shape::Rect(rect) if rect.fill == background
             )));
+            let selected = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text.starts_with("other İX") => Some(text),
+                _ => None,
+            }).unwrap();
+            assert!(selected.galley.job.sections.iter().all(|section| section.format.color != selected_color));
         }
     }
 }
@@ -4861,6 +4866,8 @@ fn wrapped_filter_results_allow_double_clicking_continuation_rows() {
     run(&mut app, vec![button(false)]);
     assert_eq!(app.tabs[0].filter.selected, Some(0));
     assert_eq!(app.tabs[0].highlight, Some(0));
+    assert_eq!(app.tabs[0].goto_line, Some(0));
+    assert!(app.focus_editor);
 }
 
 #[test]
@@ -4986,6 +4993,7 @@ fn preview_wrapped_find_double_click_navigates_the_editor() {
         if i == 900 { format!("hit target {}", "words ".repeat(20)) } else { format!("other {i}") }
     }).collect::<Vec<_>>().join("\n").into();
     app.tabs[0].filter_text = "hit target".into();
+    app.tabs[0].highlight_color = HighlightColor::DarkGray;
     app.apply_search();
     goto_frame(&ctx, &mut app, vec![]);
     let output = goto_frame(&ctx, &mut app, vec![]);
@@ -4999,10 +5007,11 @@ fn preview_wrapped_find_double_click_navigates_the_editor() {
     goto_click(&ctx, &mut app, pos);
     let output = goto_frame(&ctx, &mut app, vec![]);
     assert_eq!(app.tabs[0].highlight, Some(900));
+    assert_eq!(app.tabs[0].goto_line, Some(900));
     assert_eq!((app.tabs[app.active].preview.anchor + 1), 901);
     assert!(output.shapes.iter().any(|shape| matches!(
         &shape.shape, egui::Shape::Text(text) if text.galley.job.text.starts_with("hit target ")
-            && text.galley.job.sections.iter().all(|section| section.format.color == Color32::from_rgb(0, 255, 255))
+            && text.galley.job.sections.iter().all(|section| section.format.color != Color32::from_rgb(0, 255, 255))
     )));
 }
 
@@ -5015,6 +5024,7 @@ fn virtual_preview_find_result_highlights_unwrapped_line() {
         if i == 900 { "hit target".to_owned() } else { format!("other {i}") }
     }).collect::<Vec<_>>().join("\n").into();
     app.tabs[0].filter_text = "hit target".into();
+    app.tabs[0].highlight_color = HighlightColor::DarkGray;
     app.apply_search();
     goto_frame(&ctx, &mut app, vec![]);
     let output = goto_frame(&ctx, &mut app, vec![]);
@@ -5030,7 +5040,7 @@ fn virtual_preview_find_result_highlights_unwrapped_line() {
     assert_eq!(app.tabs[0].highlight, Some(900));
     assert!(output.shapes.iter().any(|shape| matches!(
         &shape.shape, egui::Shape::Text(text) if text.galley.job.text == "hit target"
-            && text.galley.job.sections.iter().all(|section| section.format.color == Color32::from_rgb(0, 255, 255))
+            && text.galley.job.sections.iter().all(|section| section.format.color != Color32::from_rgb(0, 255, 255))
     )));
 }
 
@@ -5286,10 +5296,7 @@ fn double_click_search_result_preserves_horizontal_scroll() {
                 egui::Shape::Text(t) if t.galley.job.text.starts_with("needle ") => Some(t),
                 _ => None,
             }).unwrap();
-            assert!(text.galley.job.sections.iter().any(|s| {
-                s.format.color == Color32::from_rgb(0, 255, 255)
-                    && text.galley.job.text[usize::from(s.byte_range.start)..usize::from(s.byte_range.end)].starts_with("needle ")
-            }));
+            assert!(text.galley.job.sections.iter().all(|s| s.format.color != Color32::from_rgb(0, 255, 255)));
             assert!(!output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == Color32::from_rgba_unmultiplied(255, 214, 0, 55))));
             assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == HighlightColor::DarkRed.color())));
             assert!((after.x - before.x).abs() < 0.1, "{before:?} -> {after:?}");
@@ -6502,13 +6509,18 @@ fn keyboard_menu_mnemonics_open_and_activate_without_editing_text() {
     }
     goto_frame(&ctx, &mut app, vec![key_event(Key::F, alt), egui::Event::Text("f".into())]);
     let output = goto_frame(&ctx, &mut app, vec![egui::Event::ModifiersChanged(Modifiers::NONE)]);
-    for (label, character) in [("New", 'N'), ("Open Recent", 'R'), ("Save As", 'A'), ("Reload", 'E'), ("Go to line", 'G')] {
+    for (label, character) in     [("New", 'N'), ("Open Recent", 'R'), ("Save As", 'A'), ("Reload", 'E')] {
         assert_menu_underline(&output, label, character);
     }
     goto_frame(&ctx, &mut app, vec![key_event(Key::N, Modifiers::NONE), egui::Event::Text("n".into())]);
     assert_eq!(app.tabs.len(), 2);
     assert_eq!(app.tabs[0].text, original);
     assert_eq!(app.tabs[1].text.as_str(), "");
+        menu_key(&ctx, &mut app, Key::E, alt);
+        let output = goto_frame(&ctx, &mut app, vec![]);
+        for (label, character) in [("Find / Replace", 'F'), ("Go to line", 'G'), ("Delete line", 'D')] {
+            assert_menu_underline(&output, label, character);
+        }
 }
 
 #[test]
@@ -6592,18 +6604,23 @@ fn keyboard_menu_arrows_enter_escape_and_disabled_items() {
 
 #[test]
 fn keyboard_menu_up_wraps_and_alt_bar_navigates_between_menus() {
+    let path = std::env::temp_dir().join(format!("rusted-menu-wrap-{}.txt", std::process::id()));
+    std::fs::write(&path, "on disk").unwrap();
     let ctx = egui::Context::default();
     let mut app = test_app();
     let alt = Modifiers { alt: true, ..Modifiers::NONE };
+    app.open_path(path.clone());
+    app.wait_for_file_io();
+    app.tabs[app.active].text = "modified".into();
     goto_frame(&ctx, &mut app, vec![]);
     menu_key(&ctx, &mut app, Key::F, alt);
     goto_frame(&ctx, &mut app, vec![]);
     menu_key(&ctx, &mut app, Key::ArrowUp, Modifiers::NONE);
     goto_frame(&ctx, &mut app, vec![]);
     menu_key(&ctx, &mut app, Key::Enter, Modifiers::NONE);
-    assert!(app.tabs[0].goto_open, "Up from New should wrap to Go to line");
+    assert_eq!(app.tabs[app.active].text.as_str(), "on disk", "Up from New should wrap to Reload");
+    std::fs::remove_file(path).unwrap();
 
-    app.tabs[0].goto_open = false;
     goto_frame(&ctx, &mut app, vec![
         egui::Event::ModifiersChanged(alt),
         egui::Event::ModifiersChanged(Modifiers::NONE),
@@ -6679,7 +6696,7 @@ fn keyboard_menu_restores_focus_and_supports_other_mnemonics() {
     let mut app = test_app();
     let alt = Modifiers { alt: true, ..Modifiers::NONE };
     goto_frame(&ctx, &mut app, vec![]);
-    menu_key(&ctx, &mut app, Key::F, alt);
+    menu_key(&ctx, &mut app, Key::E, alt);
     goto_frame(&ctx, &mut app, vec![]);
     menu_key(&ctx, &mut app, Key::G, Modifiers::NONE);
     assert!(app.tabs[0].goto_open);
@@ -6827,7 +6844,7 @@ fn replace_all_ui_updates_active_tab_results_and_supports_undo_redo() {
         app.new_tab(None, "foo other tab".into(), false, 0);
         app.active = 0;
         let output = goto_frame(&ctx, &mut app, vec![]);
-        let output = goto_click(&ctx, &mut app, find_label(&output, "File"));
+        let output = goto_click(&ctx, &mut app, find_label(&output, "Edit"));
         let output = goto_click(&ctx, &mut app, find_label(&output, "Find / Replace"));
         assert!(app.tabs[0].filter_open);
         assert!(find_label(&output, "Replace:").y > find_label(&output, "Find:").y);
@@ -7013,7 +7030,7 @@ fn goto_line_menu_scrolls_and_paints_white_with_wrap_and_tail() {
         app.tabs[0].tail = true;
         app.tabs[0].filter_open = true;
         let output = goto_frame(&ctx, &mut app, vec![]);
-        let output = goto_click(&ctx, &mut app, find_label(&output, "File"));
+        let output = goto_click(&ctx, &mut app, find_label(&output, "Edit"));
         let output = goto_click(&ctx, &mut app, find_label(&output, "Go to line"));
         assert!(app.tabs[0].goto_open);
         assert!(ctx.memory(|m| m.has_focus(egui::Id::unique(("goto_input", app.tabs[0].id)))));

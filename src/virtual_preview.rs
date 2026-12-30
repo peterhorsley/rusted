@@ -130,7 +130,7 @@ impl App {
         let hidden = tab.hidden_chars;
         let editable = !tab.tail && tab.file_ready();
         let highlights = PreviewHighlights::new(
-            &tab.search_highlights, tab.text.revision(), tab.highlight, tab.highlight_color, self.light_theme,
+            &tab.search_highlights, tab.text.revision(), tab.highlight_color, self.light_theme,
         ).with_text_color(tab.load_status_color(self.light_theme));
         let mut first_visible = 0;
         let mut last_visible = 0;

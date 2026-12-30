@@ -411,10 +411,12 @@ impl App {
             ui.style_mut().spacing = spacing;
             if let Some(line) = jump {
                 tab.highlight = Some(line);
+                tab.goto_line = Some(line);
                 tab.preview.selection.move_to_line(tab.text.revision(), line);
                 tab.scroll_to_highlight = true;
                 tab.scroll_to_end = false;
                 tab.tail = false;
+                self.focus_editor = true;
             }
             return;
         }
@@ -450,10 +452,12 @@ impl App {
         tab.filter.selected = selected;
         if let Some(line) = jump {
             tab.highlight = Some(line);
+            tab.goto_line = Some(line);
             tab.preview.selection.move_to_line(tab.text.revision(), line);
             tab.scroll_to_highlight = true;
             tab.scroll_to_end = false;
             tab.tail = false;
+            self.focus_editor = true;
         }
     }
 
@@ -516,17 +520,6 @@ impl App {
                     keyboard.activated();
                     ui.close();
                 }
-                ui.separator();
-                if menu_keyboard::item(ui, &mut keyboard, "Find / Replace", 'F', "F4 / Ctrl+F", true, key) {
-                    self.toggle_filter();
-                    keyboard.activated();
-                    ui.close();
-                }
-                if menu_keyboard::item(ui, &mut keyboard, "Go to line", 'G', "Ctrl+G", self.browser.is_none(), key) {
-                    self.open_goto();
-                    keyboard.activated();
-                    ui.close();
-                }
             });
             keyboard.top_response(&file.response, Menu::File);
             if file.inner.is_some() { shown = Some(Menu::File); }
@@ -567,6 +560,16 @@ impl App {
                     ui.colored_label(Color32::LIGHT_RED, format!("Clipboard unavailable: {error}"));
                 }
                 ui.separator();
+                if menu_keyboard::item(ui, &mut keyboard, "Find / Replace", 'F', "F4 / Ctrl+F", true, key) {
+                    self.toggle_filter();
+                    keyboard.activated();
+                    ui.close();
+                }
+                if menu_keyboard::item(ui, &mut keyboard, "Go to line", 'G', "Ctrl+G", self.browser.is_none(), key) {
+                    self.open_goto();
+                    keyboard.activated();
+                    ui.close();
+                }
                 if menu_keyboard::item(ui, &mut keyboard, "Delete line", 'D', "Ctrl+K", editable, key) {
                     action = Some(EditAction::DeleteLine);
                     keyboard.activated();

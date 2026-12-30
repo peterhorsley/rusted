@@ -176,51 +176,46 @@ pub(crate) fn replace_matches(text: &str, pattern: &str, replacement: &str, case
     changed.then_some(output)
 }
 
-fn search_colors(light: bool) -> (Color32, Color32, Color32) {
+fn search_colors(light: bool) -> (Color32, Color32) {
     if light {
-        (Color32::from_gray(50), Color32::BLACK, Color32::from_rgb(0, 38, 255))
+        (Color32::from_gray(50), Color32::BLACK)
     } else {
-        (Color32::from_gray(212), Color32::WHITE, Color32::from_rgb(0, 255, 255))
+        (Color32::from_gray(212), Color32::WHITE)
     }
 }
 
 fn preview_line_layout(
-    text: &str, truncated: bool, matches: &[std::ops::Range<usize>], selected_line: bool,
+    text: &str, truncated: bool, matches: &[std::ops::Range<usize>],
     font: &FontId, width: f32, light: bool,
 ) -> egui::text::LayoutJob {
-    let (normal, hit, selected) = search_colors(light);
+    let (normal, hit) = search_colors(light);
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = width;
     let mut append = |text: &str, color| {
         job.append(text, 0.0, egui::TextFormat { font_id: font.clone(), color, ..Default::default() });
     };
-    if selected_line {
-        append(text, selected);
-    } else {
-        let mut start = 0;
-        for range in matches {
-            if range.start >= text.len() {
-                break;
-            }
-            if range.start < start {
-                continue;
-            }
-            let end = range.end.min(text.len());
-            append(&text[start..range.start], normal);
-            append(&text[range.start..end], hit);
-            start = end;
+    let mut start = 0;
+    for range in matches {
+        if range.start >= text.len() {
+            break;
         }
-        append(&text[start..], normal);
+        if range.start < start {
+            continue;
+        }
+        let end = range.end.min(text.len());
+        append(&text[start..range.start], normal);
+        append(&text[range.start..end], hit);
+        start = end;
     }
+    append(&text[start..], normal);
     if truncated {
-        append("…", if selected_line { selected } else { normal });
+        append("…", normal);
     }
     job
 }
 
 pub(crate) struct PreviewHighlights<'a> {
     highlights: &'a SearchHighlights,
-    selected_line: Option<usize>,
     current: bool,
     light: bool,
     background: Option<Color32>,
@@ -229,13 +224,12 @@ pub(crate) struct PreviewHighlights<'a> {
 
 impl<'a> PreviewHighlights<'a> {
     pub(crate) fn new(
-        highlights: &'a SearchHighlights, revision: u64, selected_line: Option<usize>,
-        color: HighlightColor, light: bool,
+        highlights: &'a SearchHighlights, revision: u64, color: HighlightColor, light: bool,
     ) -> Self {
         let current = !highlights.active || highlights.is_current(revision);
         let background = (highlights.active && current && color != HighlightColor::DarkGray)
             .then(|| color.themed(light));
-        Self { highlights, selected_line, current, light, background, text_color: None }
+        Self { highlights, current, light, background, text_color: None }
     }
 
     pub(crate) fn with_text_color(mut self, color: Option<Color32>) -> Self {
@@ -255,8 +249,7 @@ impl<'a> PreviewHighlights<'a> {
         &self, ui: &egui::Ui, line: usize, text: &str, truncated: bool, font: &FontId, width: f32,
     ) -> Arc<egui::Galley> {
         let mut job = preview_line_layout(
-            text, truncated, self.matches(line), self.current && self.selected_line == Some(line),
-            font, width, self.light,
+            text, truncated, self.matches(line), font, width, self.light,
         );
         if let Some(color) = self.text_color {
             for section in &mut job.sections {
