@@ -35,6 +35,8 @@ struct LoadedFile {
     saved_text: String,
     crlf: bool,
     disk_len: u64,
+    // The file does not exist yet; it is created on the first save.
+    new_file: bool,
 }
 
 enum FileState {
@@ -85,6 +87,8 @@ pub(crate) struct Tab {
     // Bytes of the file on disk that are reflected in `text`.
     pub(crate) disk_len: u64,
     pub(crate) dirty: bool,
+    // Opened from a path that does not exist on disk yet; stays unsaved until it is written.
+    pub(crate) new_file: bool,
     pub(crate) message: Option<String>,
     saved_sequence: u64,
     pub(crate) filter: FilterState,
@@ -715,7 +719,11 @@ fn decode_file(bytes: Vec<u8>) -> LoadedFile {
     let text = String::from_utf8_lossy(&bytes).into_owned();
     let crlf = text.contains("\r\n");
     let saved_text = if crlf { text.replace("\r\n", "\n") } else { text };
-    LoadedFile { text: saved_text.clone().into(), saved_text, crlf, disk_len }
+    LoadedFile { text: saved_text.clone().into(), saved_text, crlf, disk_len, new_file: false }
+}
+
+fn new_file() -> LoadedFile {
+    LoadedFile { new_file: true, ..decode_file(Vec::new()) }
 }
 
 fn apply_loaded(tab: &mut Tab, file: LoadedFile) {
@@ -725,7 +733,8 @@ fn apply_loaded(tab: &mut Tab, file: LoadedFile) {
     tab.search_highlights.search(&tab.text, &tab.applied.0, tab.applied.1, tab.applied.2);
     tab.search_highlights.set_revision(tab.text.revision());
     tab.disk_len = file.disk_len;
-    tab.dirty = false;
+    tab.new_file = file.new_file;
+    tab.dirty = file.new_file;
     tab.highlight = None;
     tab.filter.needs_rescan = true;
     tab.preview = VirtualPreviewState::default();
@@ -1412,6 +1421,7 @@ impl App {
             crlf,
             disk_len,
             dirty: false,
+            new_file: false,
             message: None,
             saved_sequence: 0,
             filter: FilterState::default(),
@@ -1495,6 +1505,7 @@ impl App {
         tab.text = placeholder.clone().into();
         tab.saved_text = placeholder;
         tab.dirty = false;
+        tab.new_file = false;
         tab.tail = false;
         tab.tail_error = None;
         tab.tail_read = None;
@@ -1505,11 +1516,20 @@ impl App {
         let started = Instant::now();
         let deadline = started + LOAD_TIMEOUT;
         let spawn = std::thread::Builder::new().name("file-load".into()).spawn(move || {
-            let result = read(&path);
+            let mut missing = false;
+            let mut result = read(&path);
+            if result.as_ref().is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                && path.parent().is_some_and(Path::is_dir)
+                && !path.is_dir()
+            {
+                result = Ok(Vec::new());
+                missing = true;
+            }
             if sender.send(FileLoadEvent::ReadFinished(Instant::now())).is_err() {
                 return;
             }
             let event = match result {
+                Ok(_) if missing => FileLoadEvent::Finished(Ok(new_file())),
                 Ok(bytes) if is_binary(&bytes) => FileLoadEvent::Binary,
                 result => FileLoadEvent::Finished(result.map(decode_file)),
             };
@@ -1580,8 +1600,8 @@ impl App {
             match outcome {
                 Ok(file) => {
                     apply_loaded(tab, file);
-                    tab.tail = tail;
-                    tab.scroll_to_end = tail;
+                    tab.tail = tail && !tab.new_file;
+                    tab.scroll_to_end = tab.tail;
                     tab.file_state = FileState::Ready;
                 }
                 Err(error) => {
@@ -1809,6 +1829,7 @@ impl App {
                                 tab.saved_sequence = save.sequence;
                                 tab.path = Some(save.path.clone());
                                 tab.saved_text = save.text;
+                                tab.new_file = false;
                                 tab.dirty = tab.text != tab.saved_text;
                                 tab.disk_len = disk_len;
                                 tab.filter.needs_rescan = true;
@@ -2948,7 +2969,7 @@ mod file_loading_tests {
         let path = std::env::temp_dir().join(format!(
             "rusted-missing-load-{}-{}", std::process::id(),
             SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos()
-        ));
+        )).join("file.txt");
         let mut app = crate::tests::test_app();
         let error = std::fs::read(&path).unwrap_err().to_string();
         app.open_startup_file(path.clone(), false);

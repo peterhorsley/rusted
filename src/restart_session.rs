@@ -40,6 +40,8 @@ struct Tab<T> {
     word_wrap: bool,
     hidden_chars: bool,
     tail: bool,
+    #[serde(default)]
+    new_file: bool,
     view: ViewSnapshot,
     selection: Option<SelectionSnapshot>,
 }
@@ -137,6 +139,7 @@ pub(crate) fn write(app: &App, writer: impl Write) -> io::Result<()> {
             word_wrap: tab.word_wrap,
             hidden_chars: tab.hidden_chars,
             tail: tab.tail,
+            new_file: tab.new_file,
             view: tab.preview.snapshot(),
             selection: tab.preview.selection.snapshot(tab.text.revision()),
         }).collect(),
@@ -165,7 +168,8 @@ pub(crate) fn restore(app: &mut App, reader: impl Read) -> io::Result<()> {
         app.new_tab(path, saved.text, saved.crlf, saved.disk_len);
         let tab = app.tabs.last_mut().expect("new_tab added a tab");
         tab.saved_text = saved.saved_text;
-        tab.dirty = tab.text != tab.saved_text;
+        tab.new_file = saved.new_file;
+        tab.dirty = tab.new_file || tab.text != tab.saved_text;
         tab.filter_open = saved.filter_open;
         tab.filter_text = saved.filter_text;
         tab.replace_text = saved.replace_text;

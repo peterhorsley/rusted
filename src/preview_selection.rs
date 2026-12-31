@@ -865,7 +865,7 @@ fn apply_record(tab: &mut Tab, state: &mut PreviewSelection, record: &EditRecord
         }
     }
     tab.highlight = None;
-    tab.dirty = tab.text != tab.saved_text;
+    tab.dirty = tab.new_file || tab.text != tab.saved_text;
     state.selection = Some(selection.clone());
     state.revision = tab.text.revision();
     state.scroll_to_cursor = true;

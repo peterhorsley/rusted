@@ -1194,6 +1194,31 @@ fn startup_tail_opens_file_and_tracks_appends() {
 }
 
 #[test]
+fn missing_file_opens_as_unsaved_and_is_created_on_save() {
+    let dir = std::env::temp_dir().join(format!(
+        "rusted-missing-file-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("new.txt");
+    let mut app = test_app();
+    app.tabs.clear();
+    app.open_startup_file(path.clone(), false);
+    app.wait_for_file_io();
+    assert!(app.tabs[0].file_ready() && app.tabs[0].dirty && app.tabs[0].text.is_empty());
+    assert_eq!(app.tabs[0].tab_title(), "new.txt*");
+    assert!(!path.exists());
+    app.save();
+    app.wait_for_file_io();
+    assert!(path.exists() && !app.tabs[0].dirty && !app.tabs[0].new_file);
+
+    app.open_startup_file(dir.join("no-such-dir").join("x.txt"), false);
+    app.wait_for_file_io();
+    assert!(!app.tabs[app.active].file_ready());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn tail_accepts_file_with_active_writer() {
     use std::io::Write;
     let path = std::env::temp_dir().join(format!(
@@ -1218,9 +1243,9 @@ fn tail_accepts_file_with_active_writer() {
 #[test]
 fn startup_tail_reports_missing_file_without_enabling_tail() {
     let path = std::env::temp_dir().join(format!(
-        "rusted-startup-missing-{}-{}.txt", std::process::id(),
+        "rusted-startup-missing-{}-{}", std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
-    ));
+    )).join("file.txt");
     let mut app = test_app();
     app.tabs.clear();
     app.open_startup_file(path, true);
@@ -1340,11 +1365,11 @@ fn dropped_files_open_once_in_tabs_and_preserve_existing_edits() {
 fn dropped_invalid_paths_are_reported_without_hiding_successes() {
     let ctx = egui::Context::default();
     let mut app = test_app();
-    let missing = std::env::temp_dir().join(format!(
-        "rusted-drop-missing-{}-{}", std::process::id(),
+    let valid = std::env::temp_dir().join(format!(
+        "rusted-drop-valid-{}-{}.txt", std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
     ));
-    let valid = missing.with_extension("txt");
+    let missing = valid.with_extension("").join("file.txt");
     std::fs::write(&valid, "valid").unwrap();
     let mut input = egui::RawInput::default();
     input.dropped_files = vec![
@@ -1526,7 +1551,7 @@ fn failed_load_shows_reason_in_red_for_both_themes_and_wrap_modes() {
     let path = std::env::temp_dir().join(format!(
         "rusted-error-color-{}-{}", std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
-    ));
+    )).join("file.txt");
     let reason = std::fs::read(&path).unwrap_err().to_string();
     let first_line = format!("Failed to load {}, check the path is accessible.", path.display());
     let mut app = test_app();
@@ -1564,6 +1589,7 @@ fn failed_load_shows_reason_in_red_for_both_themes_and_wrap_modes() {
     let brightness = |color: Color32| u16::from(color.r()) + u16::from(color.g()) + u16::from(color.b());
     assert!(brightness(theme_colors[1]) < brightness(theme_colors[0]));
 
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, "recovered").unwrap();
     app.open_path(path.clone());
     app.wait_for_file_io();
