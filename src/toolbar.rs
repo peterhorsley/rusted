@@ -661,6 +661,18 @@ impl App {
                 });
                 #[cfg(windows)]
                 {
+                    let mut enabled = self.shell_menu;
+                    let label = menu_keyboard::label(ui, "Shell integration", 'S', true);
+                    let response = ui.checkbox(&mut enabled, label)
+                        .on_hover_text("Add 'Edit in RustEd' to file context menus.");
+                    if menu_keyboard::clicked(ui, &response) || key == Some(Key::S) {
+                        self.set_shell_menu(!self.shell_menu);
+                        keyboard.activated();
+                        ui.close();
+                    }
+                }
+                #[cfg(windows)]
+                {
                     let mut enabled = self.auto_update;
                     let label = menu_keyboard::label(ui, "Check for updates", 'C', true);
                     let response = ui.checkbox(&mut enabled, label);

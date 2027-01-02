@@ -22,6 +22,12 @@ pub(crate) fn test_app() -> App {
         #[cfg(windows)]
         auto_update_path: None,
         #[cfg(windows)]
+        shell_menu: true,
+        #[cfg(windows)]
+        shell_menu_path: None,
+        #[cfg(windows)]
+        shell_menu_key: crate::shell_menu::test_key(),
+        #[cfg(windows)]
         update_check: None,
         #[cfg(windows)]
         available_update: None,
@@ -7621,6 +7627,42 @@ fn unsaved_edits_menu_persists_choice_and_reports_errors() {
     std::fs::write(&path, "invalid").unwrap();
     assert!(load_unsaved_edits(&path).is_err());
     std::fs::remove_file(path).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn file_explorer_menu_registers_and_unregisters_and_persists_choice() {
+    let dir = std::env::temp_dir().join(format!(
+        "rusted-shell-menu-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+    ));
+    let path = dir.join("shell-menu.txt");
+    assert!(load_shell_menu(&path).unwrap());
+    let ctx = egui::Context::default();
+    let mut app = test_app();
+    app.shell_menu_path = Some(path.clone());
+    let key = app.shell_menu_key.clone();
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    let output = browser_click(&ctx, &mut app, find_label(&output, "Program"));
+    browser_click(&ctx, &mut app, find_label(&output, "Shell integration"));
+    assert!(!app.shell_menu);
+    assert!(!load_shell_menu(&path).unwrap());
+    assert_eq!(crate::shell_menu::read_value(&key, "").unwrap(), None);
+    let output = browser_frame(&ctx, &mut app, vec![]);
+    let output = browser_click(&ctx, &mut app, find_label(&output, "Program"));
+    browser_click(&ctx, &mut app, find_label(&output, "Shell integration"));
+    assert!(app.shell_menu);
+    assert!(load_shell_menu(&path).unwrap());
+    assert_eq!(crate::shell_menu::read_value(&key, "").unwrap().as_deref(), Some("Edit in RustEd"));
+    app.shell_menu_path = Some(path.join("invalid.txt"));
+    app.set_shell_menu(false);
+    assert!(app.shell_menu);
+    assert!(app.message.as_deref().unwrap().starts_with("Cannot change File Explorer menu:"));
+    std::fs::write(&path, "invalid").unwrap();
+    assert!(load_shell_menu(&path).is_err());
+    crate::shell_menu::remove_test_key(&key);
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }
 
 #[cfg(windows)]

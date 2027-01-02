@@ -651,6 +651,12 @@ pub(crate) struct App {
     #[cfg(windows)]
     pub(crate) auto_update_path: Option<PathBuf>,
     #[cfg(windows)]
+    pub(crate) shell_menu: bool,
+    #[cfg(windows)]
+    pub(crate) shell_menu_path: Option<PathBuf>,
+    #[cfg(windows)]
+    pub(crate) shell_menu_key: String,
+    #[cfg(windows)]
     pub(crate) update_check: Option<Receiver<crate::update::CheckResult>>,
     #[cfg(windows)]
     pub(crate) available_update: Option<semver::Version>,
@@ -1320,6 +1326,39 @@ impl App {
                 false
             }
         };
+        #[cfg(windows)]
+        let shell_menu_path = recent_file().map(|path| path.with_file_name("shell-menu.txt"));
+        #[cfg(windows)]
+        let shell_menu_key = crate::shell_menu::DEFAULT_KEY.to_owned();
+        #[cfg(windows)]
+        let shell_menu = match shell_menu_path.as_deref()
+            .ok_or_else(|| std::io::Error::other("Cannot determine the application settings directory"))
+            .and_then(load_shell_menu)
+        {
+            Ok(enabled) => enabled,
+            Err(error) => {
+                let error = format!("Cannot restore File Explorer menu setting: {error}");
+                app_log!("{error}");
+                message = Some(match message {
+                    Some(previous) => format!("{previous}; {error}"),
+                    None => error,
+                });
+                false
+            }
+        };
+        // Registering again on every start keeps the entry pointing at the current executable.
+        #[cfg(windows)]
+        if shell_menu {
+            let result = std::env::current_exe().and_then(|exe| crate::shell_menu::register(&shell_menu_key, &exe));
+            if let Err(error) = result {
+                let error = format!("Cannot add RustEd to the File Explorer menu: {error}");
+                app_log!("{error}");
+                message = Some(match message {
+                    Some(previous) => format!("{previous}; {error}"),
+                    None => error,
+                });
+            }
+        }
         let mut app = App {
             tabs: Vec::new(),
             active: 0,
@@ -1334,6 +1373,12 @@ impl App {
             auto_update,
             #[cfg(windows)]
             auto_update_path,
+            #[cfg(windows)]
+            shell_menu,
+            #[cfg(windows)]
+            shell_menu_path,
+            #[cfg(windows)]
+            shell_menu_key,
             #[cfg(windows)]
             update_check: None,
             #[cfg(windows)]
@@ -2210,6 +2255,29 @@ impl App {
                 self.message = None;
             }
             Err(error) => self.message = Some(format!("Cannot save unsaved edits setting: {error}")),
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn set_shell_menu(&mut self, enabled: bool) {
+        let result = self.shell_menu_path.as_deref()
+            .ok_or_else(|| std::io::Error::other("Cannot determine the application settings directory"))
+            .and_then(|path| save_shell_menu(path, enabled))
+            .and_then(|()| if enabled {
+                std::env::current_exe().and_then(|exe| crate::shell_menu::register(&self.shell_menu_key, &exe))
+            } else {
+                crate::shell_menu::unregister(&self.shell_menu_key)
+            });
+        match result {
+            Ok(()) => {
+                app_log!("File Explorer menu {}", if enabled { "enabled" } else { "disabled" });
+                self.shell_menu = enabled;
+                self.message = None;
+            }
+            Err(error) => {
+                app_log!("Cannot change the File Explorer menu: {error}");
+                self.message = Some(format!("Cannot change File Explorer menu: {error}"));
+            }
         }
     }
 

@@ -16,6 +16,8 @@ mod sparse_heights;
 mod virtual_filter;
 mod preview_selection;
 #[cfg(windows)]
+mod shell_menu;
+#[cfg(windows)]
 mod single_instance;
 #[cfg(windows)]
 mod transparency;
